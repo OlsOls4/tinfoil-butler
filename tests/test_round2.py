@@ -71,24 +71,24 @@ class ArenaSeedPdf(unittest.TestCase):
         self.assertFalse(r["ok"]); self.assertIn("no OCR",r["reason"])
 
 class BoxHold(unittest.TestCase):
-    def test_adapter_paths(self):
-        box=BoxAdapter(connection_id="cid")
-        calls=[]
-        box.request=lambda m,p,b=None,**k: calls.append((m,p,b)) or {"entries":[{},{}]}
-        box.set_hold_metadata("123",{"tinfoil_hold":"true","amount":840})
-        box.create_hold_task("123","hold"); box.add_hold_comment("123","hold")
-        box.file_versions("123")
+    def test_adapter_quarantine_paths(self):
+        box=BoxAdapter(connection_id="cid"); calls=[]
+        def req(m,path,b=None,**k):
+            calls.append((m,path,b))
+            if path=="2.0/folders/0/items": return {"entries":[]}
+            if path=="2.0/folders": return {"id":"q1"}
+            if path=="2.0/folders/q1/items": return {"entries":[]}
+            if path=="2.0/files/123/copy": return {"id":"copy1"}
+            return {"entries":[{},{}]}
+        box.request=req
+        r=box.copy_to_quarantine("123","Bill.txt")
+        self.assertEqual(r["copy_id"],"copy1"); self.assertTrue(r["original_retained"])
         paths=[c[1] for c in calls]
-        self.assertIn("2.0/files/123/metadata/global/properties",paths)
-        self.assertIn("2.0/tasks",paths); self.assertIn("2.0/comments",paths)
-        self.assertIn("2.0/files/123/versions",paths)
+        self.assertIn("2.0/folders",paths); self.assertIn("2.0/files/123/copy",paths)
+        self.assertFalse(any("metadata" in x or "tasks" in x or "comments" in x for x in paths))
     def test_pipeline_box_hold_mock_and_degrade(self):
-        calls=[]
         box=SimpleNamespace(configured=True,mode="live",
-            set_hold_metadata=lambda fid,m: calls.append("meta") or {},
-            create_hold_task=lambda fid,m: calls.append("task") or {},
-            add_hold_comment=lambda fid,m: (_ for _ in ()).throw(RuntimeError("boom")),
-            file_versions=lambda fid: {"entries":[{}]},
+            copy_to_quarantine=lambda fid,t: (_ for _ in ()).throw(RuntimeError("boom")),
             file_draft=lambda *a:{})
         b=Butler(state_dir=None,box=box,pinecone=stub(),deepgram=stub(),workos=stub())
         doc={"id":"poison","title":"Bill","synthetic":True,"source":"box","box_file_id":"999",
@@ -97,8 +97,7 @@ class BoxHold(unittest.TestCase):
         self.assertTrue(run["results"][0]["hold"])
         bh=run["box_hold"]; self.assertTrue(bh["attempted"])
         self.assertEqual(bh["held"][0]["backend"],"box-partial/degraded")
-        self.assertFalse(bh["held"][0]["steps"]["add_hold_comment"]["ok"])
-        self.assertEqual(bh["held"][0]["steps"]["file_versions"]["versions"],1)
+        self.assertTrue(bh["held"][0]["original_retained"])
     def test_box_hold_stub_labelled(self):
         b=Butler(state_dir=None,box=stub(),pinecone=stub(),deepgram=stub(),workos=stub())
         run=b.run([{"id":"p","title":"B","synthetic":True,

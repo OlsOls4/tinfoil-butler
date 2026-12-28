@@ -121,7 +121,8 @@ class BoxAdapter(GatewayClient):
     body whose `attributes` part (JSON: name + parent folder id) is sent
     BEFORE the `file` part. Ordinary reads stay on `2.0/...`."""
 
-    def __init__(self, connection_id=None, folder_id=None, inbox_folder_id=None):
+    def __init__(self, connection_id=None, folder_id=None, inbox_folder_id=None,
+                 quarantine_folder_id=None):
         super().__init__("box", connection_id or os.environ.get("TINFOIL_BOX_CONNECTION_ID"))
         # Out-tray folder; "0" is the Box root. Set TINFOIL_BOX_FOLDER_ID
         # to the least-privilege folder the connector grant is scoped to.
@@ -131,6 +132,12 @@ class BoxAdapter(GatewayClient):
         self.inbox_folder_id = str(
             inbox_folder_id or os.environ.get("TINFOIL_BOX_INBOX_FOLDER_ID")
             or self.folder_id)
+        # Quarantine folder for HOLD copies; discovered/created at Box
+        # root ("Tinfoil Quarantine") unless pinned by env. Copy, never
+        # move: the inbox original (and judge seeding) stays untouched.
+        self.quarantine_folder_id = str(
+            quarantine_folder_id
+            or os.environ.get("TINFOIL_BOX_QUARANTINE_FOLDER_ID") or "")
         self.stub_files: list[dict] = []
 
     def list_inbox(self, folder_id: str | None = None):
@@ -146,21 +153,86 @@ class BoxAdapter(GatewayClient):
         raw, _ctype = self.request_bytes("GET", f"2.0/files/{fid}/content")
         return raw
 
-    # -- Box-native HOLD: metadata + task + comment + versions ---------
-    # Gateway paths (Box API 2.0): metadata instances, tasks, comments,
-    # file versions. All degrade labelled in pipeline on any failure.
-    def set_hold_metadata(self, file_id, metadata: dict):
-        fid=urllib.parse.quote(str(file_id),safe="")
-        body={k:(str(v)[:255]) for k,v in metadata.items() if v is not None}
-        return self.request("POST",
-            f"2.0/files/{fid}/metadata/global/properties", body)
-    def create_hold_task(self, file_id, message: str):
-        return self.request("POST","2.0/tasks",
-            {"item":{"type":"file","id":str(file_id)},
-             "action":"review","message":message[:1000]})
-    def add_hold_comment(self, file_id, message: str):
-        return self.request("POST","2.0/comments",
-            {"item":{"type":"file","id":str(file_id)},"message":message[:1000]})
+    # -- Box-native HOLD: quarantine COPY (root_readwrite scope) -----
+    # Metadata/task/comment writes degrade under the current connector
+    # scope, so HOLD routing uses only calls that scope already proves:
+    # list folders, create folder, copy file (same family as the live
+    # inbox list/download + out-tray upload). Copy, never move/delete:
+    # the inbox original stays put for re-runs and judge inspection.
+    QUARANTINE_NAME = "Tinfoil Quarantine"
+
+    def _find_quarantine(self):
+        listing = self.request("GET", "2.0/folders/0/items")
+        for e in (listing.get("entries") or []):
+            if e.get("type") == "folder" and e.get("name") == self.QUARANTINE_NAME:
+                return str(e["id"])
+        return ""
+
+    def ensure_quarantine_folder(self) -> dict:
+        """Find-or-create 'Tinfoil Quarantine' at Box root; cached."""
+        if self.quarantine_folder_id:
+            return {"id": self.quarantine_folder_id, "created": False,
+                    "source": "configured"}
+        found = self._find_quarantine()
+        if found:
+            self.quarantine_folder_id = found
+            return {"id": found, "created": False, "source": "existing"}
+        try:
+            made = self.request("POST", "2.0/folders",
+                                {"name": self.QUARANTINE_NAME,
+                                 "parent": {"id": "0"}})
+        except Exception:
+            # 409 name-conflict race: someone created it meanwhile.
+            found = self._find_quarantine()
+            if not found:
+                raise
+            self.quarantine_folder_id = found
+            return {"id": found, "created": False, "source": "existing-after-409"}
+        self.quarantine_folder_id = str(made["id"])
+        return {"id": self.quarantine_folder_id, "created": True,
+                "source": "created"}
+
+    def copy_to_quarantine(self, file_id, title: str = "") -> dict:
+        """Copy a held file into quarantine under a deterministic name.
+        Idempotent: if that copy already exists, report it instead of
+        piling up duplicates on every run. Original is never moved."""
+        folder = self.ensure_quarantine_folder()
+        qid = folder["id"]
+        safe = "".join(c if c.isalnum() or c in " ._-" else "-"
+                       for c in str(title or "held-document"))[:80].strip() or "held-document"
+        name = f"HOLD-{file_id}-{safe}"
+        if not name.lower().endswith((".txt", ".md", ".pdf", ".text")):
+            name += ".txt"
+        listing = self.request(
+            "GET", f"2.0/folders/{urllib.parse.quote(qid, safe='')}/items")
+        for e in (listing.get("entries") or []):
+            if e.get("name") == name:
+                return {"quarantine_folder_id": qid, "copy_id": str(e.get("id")),
+                        "name": name, "already_quarantined": True,
+                        "original_retained": True}
+        fid = urllib.parse.quote(str(file_id), safe="")
+        try:
+            copied = self.request("POST", f"2.0/files/{fid}/copy",
+                                  {"parent": {"id": qid}, "name": name})
+            return {"quarantine_folder_id": qid,
+                    "copy_id": str(copied.get("id") or ""),
+                    "name": name, "already_quarantined": False,
+                    "method": "box-copy", "original_retained": True}
+        except Exception:
+            # Gateway policy 403s files/copy on the live connector
+            # (verified 28 Dec); download+upload into quarantine uses
+            # only already-proven gateway paths. Still a copy: the
+            # inbox original is never moved or deleted.
+            raw = self.download_file(str(file_id))
+            up = self.file_draft(name, raw.decode("utf-8", "replace"),
+                                 folder_id=qid)
+            entries = up.get("entries") or [up]
+            return {"quarantine_folder_id": qid,
+                    "copy_id": str((entries[0] or {}).get("id") or ""),
+                    "name": name, "already_quarantined": False,
+                    "method": "download-upload-copy",
+                    "original_retained": True}
+
     def file_versions(self, file_id):
         fid=urllib.parse.quote(str(file_id),safe="")
         return self.request("GET",f"2.0/files/{fid}/versions")

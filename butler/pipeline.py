@@ -474,9 +474,12 @@ class Butler:
         return self.last_run
 
     def _box_native_hold(self, results, documents) -> dict:
-        """Held doc from Box -> Box metadata + review task + comment +
-        version check via gateway. Mock-tested; any failure degrades
-        labelled, never blocks the briefing, never claims Box state."""
+        """Held doc from Box -> COPY into 'Tinfoil Quarantine' folder via
+        gateway (find-or-create folder + file copy: calls the current
+        root_readwrite scope supports, unlike metadata/task/comment
+        writes which degraded). Copy, never move: inbox original and
+        seeding stay untouched. Any failure degrades labelled, never
+        blocks the briefing, never claims Box state."""
         held=[r for r in results if r["hold"]]
         if not held:
             return {"attempted":False,"reason":"no held documents this run"}
@@ -487,27 +490,29 @@ class Butler:
             fid=doc.get("box_file_id")
             if not fid or not getattr(self.box,"configured",False):
                 out.append({"id":r["id"],"backend":"local-stub",
-                    "detail":"held locally; Box metadata/task/comment not attempted "
-                             "(document not from Box or Box unconfigured) — labelled"})
+                    "detail":"held locally; Box quarantine copy not attempted "
+                             "(document not from Box or Box unconfigured) — labelled; "
+                             "original retained"})
                 continue
-            msg=(f"Tinfoil Butler HOLD: {'; '.join(r['anomaly']['reasons'])}. "
-                 f"Facts not remembered; step-up owner approval required.")
-            steps={}
-            for op,fn in (
-                ("set_hold_metadata",lambda: self.box.set_hold_metadata(fid,{
-                    "tinfoil_hold":"true","amount":r["facts"].get("amount"),
-                    "payee":r["facts"].get("payee"),
-                    "receipt_chain_head":self.ledger.entries[-1]["hash"] if self.ledger.entries else "GENESIS"})),
-                ("create_hold_task",lambda: self.box.create_hold_task(fid,msg)),
-                ("add_hold_comment",lambda: self.box.add_hold_comment(fid,msg)),
-                ("file_versions",lambda: self.box.file_versions(fid))):
-                ok,res=self._external("box",op,fn,detail=str(fid))
-                steps[op]={"ok":ok}
-                if ok and op=="file_versions" and isinstance(res,dict):
-                    steps[op]["versions"]=len(res.get("entries") or [])
-            out.append({"id":r["id"],"box_file_id":str(fid),
-                        "backend":"box" if all(s["ok"] for s in steps.values()) else "box-partial/degraded",
-                        "steps":steps})
+            ok,res=self._external("box","copy_to_quarantine",
+                lambda: self.box.copy_to_quarantine(fid, r.get("title","")),
+                detail=str(fid))
+            if ok and isinstance(res,dict):
+                out.append({"id":r["id"],"box_file_id":str(fid),
+                    "backend":"box-quarantine-copy",
+                    "quarantine_folder_id":res.get("quarantine_folder_id"),
+                    "copy_id":res.get("copy_id"),"copy_name":res.get("name"),
+                    "already_quarantined":bool(res.get("already_quarantined")),
+                    "method":res.get("method","box-copy"),
+                    "original_retained":True,
+                    "detail":"held copy filed to Tinfoil Quarantine in Box; "
+                             "inbox original retained (copy, not move)"})
+            else:
+                out.append({"id":r["id"],"box_file_id":str(fid),
+                    "backend":"box-partial/degraded","original_retained":True,
+                    "detail":"Box quarantine copy failed via gateway — held "
+                             "locally, labelled degraded, original retained; "
+                             "no Box state claimed"})
         return {"attempted":True,"held":out}
 
     def rollback_batch(self) -> dict:

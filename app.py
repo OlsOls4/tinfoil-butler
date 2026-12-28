@@ -276,7 +276,8 @@ class Handler(BaseHTTPRequestHandler):
                 text = doc["text"]
             with LOCK:
                 result = arena().submit(payload.get("name", ""), text,
-                                        client=self.client_address[0])
+                                        client=self.client_address[0],
+                                        filename=str(payload.get("filename",""))[:120])
             self._json(result, 200 if result.get("ok") else 429)
         elif path == "/api/approve/issue":
             if MODE == "reader":
@@ -662,6 +663,9 @@ PAGE = r"""<!DOCTYPE html>
   .contra{padding:12px 0;border-bottom:1px solid var(--hairline);line-height:1.5}
   .contra b{color:var(--red)}
   .graph-svg svg{width:100%;height:auto;display:block}
+  .dropzone{border:2px dashed var(--line,#999);border-radius:var(--radius);padding:18px;text-align:center;cursor:pointer;margin:12px 0}
+  .dropzone.drag-over{border-color:var(--red);background:rgba(180,35,24,.06)}
+  .proof-shot{border:2px dashed var(--line,#999);border-radius:var(--radius);padding:24px;text-align:center}
   .arena-grid{display:grid;grid-template-columns:7fr 5fr;gap:24px;align-items:start}
   .board{list-style:none}
   .board li{display:flex;gap:12px;padding:8px 0;border-bottom:1px solid var(--hairline)}
@@ -774,6 +778,12 @@ PAGE = r"""<!DOCTYPE html>
     <div class="panel">
       <input id="arena-name" placeholder="Your name (sanitised)" aria-label="Arena name" maxlength="24">
       <div id="arena-presets" class="presets"></div>
+      <div id="arena-drop" class="dropzone" tabindex="0" role="button" aria-label="Drop a hostile PDF or text file">
+        <strong>Drop a hostile PDF here</strong> (or click to choose) — text-layer
+        extraction in your browser upload, scanned in the isolated arena;
+        the filename is scanned as an attack channel too. Max 256 KB, no OCR claimed.
+        <input id="arena-file" type="file" accept=".pdf,.txt,.md,application/pdf,text/plain" hidden>
+      </div>
       <textarea id="arena-text" rows="5" placeholder="…or paste your own hostile document, or a base64 PDF (data:application/pdf;base64,…)"></textarea>
       <button id="arena-submit" class="btn" type="button">Submit attack</button>
       <div id="arena-result" role="status" style="margin-top:16px"></div>
@@ -829,6 +839,26 @@ PAGE = r"""<!DOCTYPE html>
     </div>
     <div id="approval" role="status"></div>
   </div>
+</section>
+
+
+<section class="feature" aria-label="WorkOS proof">
+  <h2>WorkOS proof — verified 28 Dec 2026 (staging)</h2>
+  <p class="lede">A real owner sign-in completed the direct public-client PKCE flow
+  against the WorkOS <em>staging</em> environment on 28 Dec 2026: AuthKit redirect,
+  S256 code challenge, <span class="mono">/auth/callback</span> exchange with no
+  client secret on this Sprite, HttpOnly session established, held drafts
+  releasable by that session. Per-process badge rule still applies: after a
+  restart it reads CONFIGURED until a successful exchange flips it LIVE —
+  configuration alone is never claimed as live. Production use needs a
+  production WorkOS environment; this demo is staging, labelled.</p>
+  <figure class="proof-shot">
+    <p><strong>Screenshot placeholder — honest gap.</strong></p>
+    <p class="sub">No WorkOS sign-in screenshot has been captured yet, so none is
+    shown or faked here. The proof judges can check is live: use
+    “Sign in with WorkOS AuthKit” above and watch the badge flip LIVE after
+    the exchange.</p>
+  </figure>
 </section>
 
 <div class="details-stack">
@@ -1015,15 +1045,29 @@ async function loadBoard(){
       '<li><span>'+(i+1)+'. '+esc(e.name)+(e.seed?' <span class="badge">council seed</span>':'')+'</span><span class="sub">'+esc(e.classes.join(', ')||'no class')+'</span><span class="score">'+e.score+'</span></li>').join('')
       :'<li>No attacks yet — be first.</li>'; }catch(e){}
 }
-async function arenaSubmit(preset){
+async function arenaSubmit(preset,overrideText,filename){
   $('arena-result').textContent='Running in isolated sandbox…';
   try{ const r=await (await fetch('/api/arena',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({name:$('arena-name').value,preset:preset||'',text:preset?'':$('arena-text').value})})).json();
+      body:JSON.stringify({name:$('arena-name').value,preset:preset||'',filename:filename||'',text:preset?'':(overrideText!==undefined?overrideText:$('arena-text').value)})})).json();
     $('arena-result').innerHTML=r.ok?('<b>'+esc(r.entry.verdict)+'</b> · score <b>'+r.entry.score+'</b><br><span class="sub">'+esc(r.isolation)+'</span>')
       :'&#10005; '+esc(r.reason);
     loadBoard(); }catch(e){ $('arena-result').textContent='Arena failed — check the server.'; }
 }
 $('arena-submit').onclick=()=>arenaSubmit('');
+(function(){const dz=$('arena-drop'),fi=$('arena-file');if(!dz)return;
+ dz.onclick=()=>fi.click();
+ dz.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();fi.click();}};
+ ['dragenter','dragover'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.add('drag-over');}));
+ ['dragleave','drop'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.remove('drag-over');}));
+ function handle(file){if(!file)return;
+  if(file.size>256*1024){$('arena-result').textContent='File too large — 256 KB max for the arena.';return;}
+  const r=new FileReader();
+  r.onload=()=>arenaSubmit('',String(r.result||''),file.name);
+  r.onerror=()=>{$('arena-result').textContent='Could not read that file in the browser.';};
+  if(/\.pdf$/i.test(file.name)||file.type==='application/pdf')r.readAsDataURL(file);
+  else r.readAsText(file);}
+ dz.addEventListener('drop',e=>handle(e.dataTransfer.files[0]));
+ fi.onchange=()=>handle(fi.files[0]);})();
 $('issue').onclick=async()=>{
   const r=await (await fetch('/api/approve/issue',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).json();
   $('issued').innerHTML=r.ok?('Approval code <b class="mono">'+esc(r.code||'—')+'</b>'+

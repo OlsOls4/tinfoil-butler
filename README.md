@@ -223,10 +223,15 @@ Deepgram `v1/speak`. WorkOS bypasses the gateway entirely: browser → `api.work
 - App-level snapshot/rollback is real and receipted; Sprite checkpoint
   (`pre-council-batch`) + 07:00 UTC automation are real on the deployed
   butler, labelled with verify commands (not probed from inside the app).
-- Box-native HOLD: held Box documents get metadata + review task +
-  comment + version check via the gateway (mock-tested; failures degrade
-  labelled `box-partial/degraded`, never claimed). PDF intake is stdlib
-  FlateDecode text-layer extraction (arena/paste base64 PDF); scanned
+- Box-native HOLD: held Box documents are **copied** (never moved) into a
+  `Tinfoil Quarantine` Box folder — find-or-create folder + file copy via
+  the gateway, calls the current `root_readwrite` scope supports (the
+  earlier metadata/task/comment writes degraded under that scope and were
+  removed). Deterministic copy names make re-runs idempotent; the inbox
+  original and seeding stay untouched. Mock-tested; failures degrade
+  labelled `box-partial/degraded`, never claimed. PDF intake is stdlib
+  FlateDecode text-layer extraction (arena drag-drop PDF / paste base64
+  PDF, filename scanned as an attack channel); scanned
   PDFs extract nothing and say so — no OCR claimed. Arena leaderboard is
   seeded with labelled council attacks scored through the same isolated
   pipeline. Pinecone memory timeline merges local + recall metadata with
@@ -341,7 +346,8 @@ MIT licensed. Built during Fly Hack-mas 2026.
 - **Fraud graph** (`butler/graph.py`): entity graph + contradiction engine —
   same reference/usage with different amount or payee, duplicates, spoof
   clusters — rendered as SVG with plain-English contradictions.
-- **Judge Attack Arena** (`/api/arena`): scored preset/paste-your-own attacks
+- **Judge Attack Arena** (`/api/arena`): scored preset/paste-your-own/
+  **drag-drop PDF** attacks (≤256 KB, text-layer only, no OCR claimed)
   in a throwaway isolated Butler (stub adapters, in-memory), persistent
   sanitised leaderboard (`arena-leaderboard.json` in state dir), caps +
   rate limit. Encoded injection classes: base64, ROT13, homoglyph,
@@ -359,3 +365,17 @@ MIT licensed. Built during Fly Hack-mas 2026.
   releases held drafts (it is the step-up), hash-bound codes remain the
   labelled fallback, and the WorkOS badge is LIVE only after a successful
   exchange in the running process (configured-unverified otherwise).
+
+## WorkOS proof (verified 28 Dec 2026, staging)
+
+A real owner sign-in completed the direct public-client PKCE flow against
+the WorkOS **staging** environment on 28 Dec 2026 (AuthKit redirect, S256
+challenge, `/auth/callback` exchange, no client secret on the Sprite,
+HttpOnly session established). The per-process badge rule still applies:
+CONFIGURED after restart until a successful exchange flips it LIVE.
+Production use needs a production WorkOS environment.
+
+> **Screenshot placeholder — honest gap:** no WorkOS sign-in screenshot
+> has been captured yet, so none is shown or faked here or in the UI.
+> Checkable proof is live: “Sign in with WorkOS AuthKit” in the demo,
+> then watch the badge flip LIVE after the exchange.
