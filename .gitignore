@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+state/
+memory.json
+receipts.json
+briefing.txt
+briefing.log
+.env
+.env.*
+.DS_Store
