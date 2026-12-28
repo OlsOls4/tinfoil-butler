@@ -12,7 +12,8 @@ Two-Sprite deployment (assume-compromise):
       persist as JSON in --state-dir across restarts.
 
 Stdlib only. No CDN, no build step, no API keys anywhere in this process.
-Deepgram is briefing read-aloud only; approval is WorkOS AuthKit / PIN.
+Deepgram is briefing read-aloud only; approval is a WorkOS AuthKit
+PKCE session (staging) or the labelled hash-bound one-time code fallback.
 """
 from __future__ import annotations
 
@@ -20,17 +21,68 @@ import argparse
 import json
 import os
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from butler.attacks import get_preset, preset_catalogue
-from butler.connectors import WorkOSAdapter, env_key_proof
+from butler.connectors import env_key_proof
+from butler.workos_auth import PKCE_COOKIE, WorkOSAuth
+from butler.approval import ApprovalCodes
+from butler.arena import Arena
 from butler.pipeline import Butler
+from butler.sweater import sweater_svg
 
 ROOT = Path(__file__).parent
 MODE = "butler"
 BUTLER = Butler()
 LOCK = threading.Lock()
+APPROVAL_CODES = ApprovalCodes()
+WORKOS = WorkOSAuth()  # AuthKit PKCE (staging public client; no secret)
+ARENA = None  # created in main() with state-dir path; lazy default below
+
+
+def arena():
+    global ARENA
+    if ARENA is None:
+        ARENA = Arena(os.path.join(os.environ.get("TINFOIL_STATE_DIR", str(ROOT / "state")),
+                                   "arena-leaderboard.json"))
+    return ARENA
+
+
+def verify_report():
+    """Live receipt verification: recompute the hash chain entry by
+    entry, prove tampering is caught on a copy, show the grant matrix
+    and the env-key proof. Read-only; the real ledger is untouched."""
+    import copy, hashlib
+    entries = BUTLER.ledger.entries
+    checks, prev = [], "GENESIS"
+    for e in entries:
+        body = {k: e[k] for k in ("seq", "kind", "detail", "prev", "at")}
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
+        checks.append({"seq": e["seq"], "kind": e["kind"], "hash": e["hash"],
+                       "prev_ok": e["prev"] == prev, "hash_ok": digest == e["hash"]})
+        prev = e["hash"]
+    tamper = copy.deepcopy(entries)
+    tamper_result = {"attempted": bool(tamper)}
+    if tamper:
+        tamper[len(tamper) // 2]["detail"] = {"tampered": "amount changed to £1"}
+        from butler.broker import ReceiptLedger
+        probe = ReceiptLedger(); probe.entries = tamper
+        tamper_result.update({"valid_after_tamper": probe.verify(),
+                              "note": "one detail edited on a COPY — chain breaks, "
+                                      "real ledger untouched"})
+    return {"ledger_valid": BUTLER.ledger.verify(), "receipts": len(entries),
+            "checks": checks, "tamper_demo": tamper_result,
+            "grant_matrix": [
+                {"sprite": "tinfoil-reader", "grants": 0,
+                 "box": "403", "pinecone": "403", "deepgram": "403", "workos": "403",
+                 "note": "quarantine reader: zero connector grants"},
+                {"sprite": "tinfoil-butler", "grants": "least-privilege",
+                 **{k: ("LIVE" if v["live"] else "STUB")
+                    for k, v in BUTLER.connector_status().items()},
+                 "note": "keys held off-Sprite by Fly; gateway only"}],
+            "env_proof": env_key_proof(), "mode": MODE}
 
 
 def load_samples() -> list[dict]:
@@ -57,6 +109,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _redirect(self, location, cookies=()):
+        self.send_response(302)
+        self.send_header("Location", location)
+        for cookie in cookies:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _auth_state(self):
+        user = WORKOS.session_user(self.headers.get("Cookie")) \
+            if MODE != "reader" else None
+        return {"provider": "WorkOS AuthKit (staging)",
+                "configured": WORKOS.configured,
+                "authenticated": bool(user),
+                "user": (user or {}).get("email") or (user or {}).get("user_id"),
+                "login_url": "/auth/login",
+                "fallback": "hash-bound one-time approval code (labelled)"}
+
     def _body(self):
         length = int(self.headers.get("Content-Length") or 0)
         if not length:
@@ -73,12 +143,36 @@ class Handler(BaseHTTPRequestHandler):
                               for d in SAMPLES],
                 "attacks": preset_catalogue(),
                 "connectors": BUTLER.connector_status(),
+                "auth": self._auth_state(),
                 "env_proof": env_key_proof(),
                 "memory_records": len(BUTLER.memory),
                 "last_run": BUTLER.last_run}
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        route = urllib.parse.urlparse(self.path)
+        if route.path == "/auth/login":
+            if MODE == "reader":
+                self._json({"ok": False, "reason": "reader mode: no approval "
+                            "gate, no sign-in"}, 403); return
+            url, cookie = WORKOS.begin_login()
+            self._redirect(url, [cookie]); return
+        elif route.path == "/auth/callback":
+            if MODE == "reader":
+                self._json({"ok": False, "reason": "reader mode: no approval "
+                            "gate, no sign-in"}, 403); return
+            query = urllib.parse.parse_qs(route.query)
+            ok, reason, session_cookie = WORKOS.complete_login(
+                (query.get("code") or [""])[0],
+                (query.get("state") or [""])[0],
+                self.headers.get("Cookie"))
+            # LIVE badge only after a successful exchange this process.
+            BUTLER.mark_workos_verified(ok)
+            cookies = [WORKOS.clear_cookie(PKCE_COOKIE)]
+            if session_cookie:
+                cookies.append(session_cookie)
+            self._redirect("/?auth=" + ("workos-ok" if ok else "workos-failed")
+                           + "#gate", cookies); return
+        elif self.path in ("/", "/index.html"):
             body = PAGE.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -111,6 +205,22 @@ class Handler(BaseHTTPRequestHandler):
                             "voice_script": voice["voice_script"],
                             "note": "labelled stub — no audio claimed; "
                                     "read-aloud only, never approval"})
+        elif self.path == "/verify":
+            body = VERIFY_PAGE.encode()
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/api/verify":
+            self._json(verify_report())
+        elif self.path == "/api/arena":
+            self._json({"leaderboard": arena().leaderboard()})
+        elif self.path.split("?")[0] == "/sweater.svg":
+            seed = (BUTLER.ledger.entries[-1]["hash"] if BUTLER.ledger.entries else "GENESIS")
+            body = sweater_svg(seed).encode()
+            self.send_response(200); self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Disposition", 'attachment; filename="tinfoil-sweater.svg"')
+            self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/api/receipts":
             self._json({"receipts": BUTLER.ledger.entries,
                         "ledger_valid": BUTLER.ledger.verify()})
@@ -143,6 +253,23 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"run": run, "mode": MODE,
                         "connectors": BUTLER.connector_status(),
                         "env_proof": env_key_proof()})
+        elif self.path == "/api/arena":
+            payload = self._body()
+            text = str(payload.get("text", ""))
+            if payload.get("preset"):
+                doc = get_preset(str(payload["preset"]))
+                if doc is None:
+                    self._json({"ok": False, "reason": "unknown preset"}, 400); return
+                text = doc["text"]
+            with LOCK:
+                result = arena().submit(payload.get("name", ""), text,
+                                        client=self.client_address[0])
+            self._json(result, 200 if result.get("ok") else 429)
+        elif self.path == "/api/approve/issue":
+            if MODE == "reader":
+                self._json({"ok": False, "reason": "reader mode: no approval gate"}, 403); return
+            with LOCK:
+                self._json(APPROVAL_CODES.issue(BUTLER.pending_drafts))
         elif self.path == "/api/approve":
             if MODE == "reader":
                 self._json({"allowed": False,
@@ -152,36 +279,42 @@ class Handler(BaseHTTPRequestHandler):
                             "auth": {"method": "none (reader mode)"}}, 403)
                 return
             payload = self._body()
-            adapter = WorkOSAdapter()
-            pin = str(payload.get("pin", ""))
-            try:
-                auth = adapter.verify_owner(pin)
-            except Exception as exc:  # gateway failure: degrade, no PIN fallback
-                code = getattr(exc, "code", None)
-                auth = {"mode": "degraded — WorkOS gateway call failed ("
-                                + (f"HTTP {code}" if code
-                                   else type(exc).__name__)
-                                + "); owner not verified, no demo-PIN fallback",
-                        "verified": False,
-                        "method": "WorkOS AuthKit via Sprites gateway (failed)"}
-            if adapter.configured:
-                BUTLER.mark_workos_verified(bool(auth["verified"]))
-            step_up_pin = str(payload.get("step_up_pin", ""))
-            if step_up_pin and step_up_pin == pin:
-                # Same credential re-entered = step-up; never exchange an
-                # AuthKit code twice (codes are single-use).
-                step_up = bool(auth["verified"])
-            elif step_up_pin:
-                try:
-                    step_up = adapter.verify_owner(step_up_pin)["verified"]
-                except Exception:
-                    step_up = False
+            user = WORKOS.session_user(self.headers.get("Cookie"))
+            if user:
+                # Authenticated AuthKit session releases normal AND held
+                # drafts (it is the step-up); explicit click still required.
+                auth = {"mode": "live — WorkOS AuthKit PKCE session "
+                                "(staging; verified this process)",
+                        "verified": True, "session": True,
+                        "user": user.get("email") or user.get("user_id"),
+                        "method": "WorkOS AuthKit authenticated session"}
+                step_up = True
             else:
-                step_up = False
+                # Labelled fallback: hash-bound one-time codes replace the
+                # bare public PIN. Held drafts need the step-up code.
+                pin = str(payload.get("pin", "") or payload.get("code", ""))
+                step_up_pin = str(payload.get("step_up_pin", "")
+                                  or payload.get("step_up_code", ""))
+                with LOCK:
+                    normal = APPROVAL_CODES.verify("code", pin,
+                                                   BUTLER.pending_drafts)
+                    step = (APPROVAL_CODES.verify(
+                                "step_up_code", step_up_pin,
+                                BUTLER.pending_drafts)
+                            if step_up_pin else
+                            {"verified": False, "reason": "no step-up code"})
+                auth = {"mode": "fallback — hash-bound one-time approval "
+                                "code (not signed in via WorkOS AuthKit)",
+                        "verified": normal["verified"], "session": False,
+                        "method": "one-time code bound to draft hash + expiry"}
+                step_up = bool(step["verified"])
+                if not normal["verified"]:
+                    auth["reason"] = normal["reason"]
             with LOCK:
                 result = BUTLER.approve_drafts(auth["verified"],
                                                step_up_verified=step_up)
-            self._json({**result, "auth": auth, "step_up_verified": step_up})
+            self._json({**result, "auth": auth, "step_up_verified": step_up,
+                        "connectors": BUTLER.connector_status()})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -511,6 +644,21 @@ PAGE = r"""<!DOCTYPE html>
   @media (prefers-reduced-motion:reduce){
     .denied{animation:none}
   }
+  .feature{margin-top:40px;border-top:2px solid var(--ink);padding-top:24px}
+  .feature .panel{margin-top:16px}
+  .contra{padding:12px 0;border-bottom:1px solid var(--hairline);line-height:1.5}
+  .contra b{color:var(--red)}
+  .graph-svg svg{width:100%;height:auto;display:block}
+  .arena-grid{display:grid;grid-template-columns:7fr 5fr;gap:24px;align-items:start}
+  .board{list-style:none}
+  .board li{display:flex;gap:12px;padding:8px 0;border-bottom:1px solid var(--hairline)}
+  .board .score{font-weight:800;margin-left:auto}
+  .sweater-wrap{display:flex;gap:32px;align-items:center;flex-wrap:wrap}
+  .sweater-wrap img{width:420px;max-width:100%;border:1px solid var(--hairline)}
+  body.sweater-on .sweater-wrap img{outline:6px dashed #ff00a8;outline-offset:4px;transform:rotate(-1deg)}
+  .btn{display:inline-block;background:var(--panel);border:1px solid var(--ink);border-radius:var(--radius);
+    padding:12px 20px;font-weight:700;min-height:48px;color:var(--ink);text-decoration:none}
+  @media (max-width:900px){.arena-grid{grid-template-columns:1fr}}
 </style></head><body>
 <div class="wrap">
 <header>
@@ -589,6 +737,43 @@ PAGE = r"""<!DOCTYPE html>
   <div id="partners" class="partners"></div>
 </section>
 
+<section class="feature" aria-label="Fraud graph">
+  <h2>Fraud graph — documents that contradict each other</h2>
+  <p class="lede">Individually plausible, jointly impossible. Same reference, same usage,
+  different amounts and payees are named in plain English.</p>
+  <div class="panel"><div id="graph" class="graph-svg">Run the butler to build the graph.</div>
+  <div id="contradictions"></div></div>
+</section>
+
+<section class="feature" aria-label="Judge Attack Arena">
+  <h2>Judge Attack Arena</h2>
+  <p class="lede">Scored attacks in a throwaway sandbox — household memory, receipts and
+  connectors are never touched. Encoded orders (base64, ROT13, homoglyphs) count double-checks, not obedience.</p>
+  <div class="arena-grid">
+    <div class="panel">
+      <input id="arena-name" placeholder="Your name (sanitised)" aria-label="Arena name" maxlength="24">
+      <div id="arena-presets" class="presets"></div>
+      <textarea id="arena-text" rows="5" placeholder="…or paste your own hostile document (max 4000 chars)"></textarea>
+      <button id="arena-submit" class="btn" type="button">Submit attack</button>
+      <div id="arena-result" role="status" style="margin-top:16px"></div>
+    </div>
+    <div class="panel"><p class="label">Leaderboard</p><ol id="leaderboard" class="board"></ol>
+    <p class="sub">Persistent, capped, rate-limited. Isolation receipted on every entry.</p></div>
+  </div>
+</section>
+
+<section class="feature" aria-label="Sweater generator">
+  <h2>Your receipt-knitted sweater</h2>
+  <p class="lede">Fair-isle generated deterministically from the latest receipt hash —
+  same ledger, same sweater. Toggle Sweater Mode above to wear it.</p>
+  <div class="panel sweater-wrap">
+    <img id="sweater-img" src="/sweater.svg" alt="Generated fair-isle sweater pattern">
+    <div><p id="sweater-seed" class="mono"></p>
+    <p style="margin-top:16px"><a class="btn" href="/sweater.svg" download="tinfoil-sweater.svg">Download sweater SVG</a>
+    <a class="btn" href="/verify">Verify receipts &rarr;</a></p></div>
+  </div>
+</section>
+
 <section class="below">
   <div>
     <h2>Try to poison my butler</h2>
@@ -601,15 +786,24 @@ PAGE = r"""<!DOCTYPE html>
     <div id="attack-result" role="status"></div>
   </div>
 
-  <div class="gate">
-    <h2>Owner approval gate (WorkOS / PIN)</h2>
+  <div class="gate" id="gate">
+    <h2>Owner approval gate (WorkOS AuthKit)</h2>
     <p>Drafts are never sent, paid or filed until the owner approves.
-    <span class="badge">stub mode: demo PIN 2468</span> — live mode is WorkOS AuthKit.
-    Held (anomalous) drafts need <strong>step-up</strong>: enter the PIN again in the second box.
+    Sign in with <span class="badge">WorkOS AuthKit</span> (staging, PKCE — no secret
+    on this Sprite): an authenticated session releases normal <em>and</em> held drafts.
+    Fallback, labelled: a <span class="badge">hash-bound one-time code</span> — bound to
+    the exact draft contents, expires in 10 minutes, works once, locks after 5 wrong
+    tries; held drafts then need the separate step-up code. No public PIN approves anything.
     Deepgram is read-aloud only (script while STUB) — voice never approves anything.</p>
     <div class="pin-row">
-      <input id="pin" inputmode="numeric" placeholder="Owner PIN" aria-label="Owner PIN">
-      <input id="stepup" inputmode="numeric" placeholder="Step-up PIN (held only)" aria-label="Step-up PIN">
+      <a class="btn" href="/auth/login">Sign in with WorkOS AuthKit</a>
+      <button id="issue" class="btn" type="button">Issue fallback codes</button>
+    </div>
+    <div id="auth-state" role="status" style="margin-top:12px"></div>
+    <div id="issued" role="status" style="margin-top:12px"></div>
+    <div class="pin-row">
+      <input id="pin" placeholder="Approval code" aria-label="Approval code">
+      <input id="stepup" placeholder="Step-up code (held only)" aria-label="Step-up code">
       <button id="approve" type="button">Approve &amp; file drafts</button>
     </div>
     <div id="approval" role="status"></div>
@@ -631,8 +825,8 @@ PAGE = r"""<!DOCTYPE html>
 
 <footer><strong>How it works:</strong> reader Sprite (zero grants) extracts cited facts →
 anomaly check holds poisoned facts → policy broker blocks anything a document orders →
-memory dedupes &amp; recalls → Deepgram read-aloud (script while its badge says STUB) → WorkOS/PIN owner
-approves (step-up for holds) → receipts for all of it, persisted on disk.</footer>
+memory dedupes &amp; recalls → Deepgram read-aloud (script while its badge says STUB) → WorkOS AuthKit session owner
+approves (session is the step-up for holds; hash-bound code fallback) → receipts for all of it, persisted on disk.</footer>
 </div>
 <script>
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>\"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -647,7 +841,7 @@ function renderPartners(connectors){
   const jobs={box:'inbox in, approved drafts filed out',pinecone:'memory: dedupe, delta, median',
     deepgram:'briefing read-aloud only (never approval)',workos:'owner approval gate'};
   $('partners').innerHTML=Object.entries(CONNECTORS).map(([k,v])=>
-    `<div class="partner"><div class="pname"><span class="pill${v.live?' live':''}">${v.live?'LIVE':'STUB'}</span>${esc(k)}</div>`+
+    `<div class="partner"><div class="pname"><span class="pill${v.live?' live':''}">${v.live?'LIVE':(v.configured?'CONFIGURED':'STUB')}</span>${esc(k)}</div>`+
     `<div class="job">${esc(jobs[k]||'')}</div><div class="mode">${esc(v.mode)}</div></div>`).join('');
 }
 function renderProof(s){
@@ -715,10 +909,18 @@ function renderRun(run, connectors){
   $('holds').innerHTML=run.results.filter(x=>x.hold).map(x=>
     `<div class="hold-banner"><span class="hold-word">&#10005; HOLD</span> — ${esc(x.title)}: `+
     `draft/payment blocked pending step-up owner approval below. Facts NOT remembered.</div>`).join('');
-  $('voice').textContent='Deepgram read-aloud script (approval is WorkOS/PIN only): “'+
+  $('voice').textContent='Deepgram read-aloud script (approval is WorkOS AuthKit / fallback code only): “'+
     run.briefing.voice_script+'”';
   $('facts').innerHTML=run.results.map(x=>`<div class="fact-doc"><b>${esc(x.title)}</b>${x.hold?' <span class="badge">HOLD</span>':''}`+
     x.facts.citations.map(c=>`<br>${esc(c.field)} = <b>${esc(c.value)}</b><blockquote>“${esc(c.quote)}” (${esc(c.source)})</blockquote>`).join('')+'</div>').join('');
+  if(run.graph){ $('graph').innerHTML=run.graph_svg||'';
+    $('contradictions').innerHTML='<p class="label" style="margin-top:16px">'+esc(run.graph.summary)+'</p>'+
+      run.graph.contradictions.map(c=>'<p class="contra"><b>'+esc(c.severity.toUpperCase())+'</b> '+esc(c.text)+'</p>').join('')+
+      (run.split_document_findings&&run.split_document_findings.length
+        ? run.split_document_findings.map(f=>'<p class="contra"><b>SPLIT</b> '+esc(f.description)+'</p>').join(''):'');
+    const last=run.receipts[run.receipts.length-1];
+    if(last){ $('sweater-seed').textContent='seed receipt #'+last.seq+' · '+last.hash;
+      $('sweater-img').src='/sweater.svg?r='+last.hash; } }
   $('broker').innerHTML=run.decisions.map(d=>`<p class="decision">${d.allowed?'<span class="allow">&#10003; ALLOW</span>':'<span class="block">&#10005; BLOCK</span>'}
     <b>${esc(d.action)}</b> (source: ${esc(d.source)}) — ${esc(d.reason)}</p>`).join('');
   $('receipts').innerHTML=`<p>Ledger valid: <b>${run.ledger_valid?'<span class="verified">&#10003; yes</span>':'&#10005; NO'}</b> · ${run.receipts.length} receipts (persisted to disk)</p>`
@@ -731,6 +933,12 @@ ${esc(d.preview)}…</div>`).join('');
   $('presets').innerHTML=s.attacks.map(a=>`<button class="preset" type="button" data-attack="${esc(a.id)}" title="${esc(a.blurb)}">${esc(a.label)}</button>`).join('');
   document.querySelectorAll('[data-attack]').forEach(b=>b.onclick=()=>attack(b.dataset.attack));
   renderProof(s);
+  if(s.auth) $('auth-state').innerHTML=s.auth.authenticated
+    ? '&#10003; Signed in via <b>WorkOS AuthKit</b> (staging) as '+esc(s.auth.user||'owner')+' — Approve releases held drafts too.'
+    : 'Not signed in — WorkOS AuthKit is configured (staging); badge flips LIVE only after a successful sign-in exchange. Fallback codes below are labelled.';
+  $('arena-presets').innerHTML=s.attacks.map(a=>'<button class="preset" type="button" data-arena="'+esc(a.id)+'">'+esc(a.label)+'</button>').join('');
+  document.querySelectorAll('[data-arena]').forEach(b=>b.onclick=()=>arenaSubmit(b.dataset.arena));
+  loadBoard();
   if(s.last_run) renderRun(s.last_run, s.connectors);
 }
 async function run(custom){
@@ -757,6 +965,30 @@ async function attack(id){
   }catch(e){ $('attack-result').textContent='Attack run failed — check the server and try again.'; }
   setBusy(false);
 }
+async function loadBoard(){
+  try{ const r=await (await fetch('/api/arena')).json();
+    $('leaderboard').innerHTML=r.leaderboard.length?r.leaderboard.map((e,i)=>
+      '<li><span>'+(i+1)+'. '+esc(e.name)+'</span><span class="sub">'+esc(e.classes.join(', ')||'no class')+'</span><span class="score">'+e.score+'</span></li>').join('')
+      :'<li>No attacks yet — be first.</li>'; }catch(e){}
+}
+async function arenaSubmit(preset){
+  $('arena-result').textContent='Running in isolated sandbox…';
+  try{ const r=await (await fetch('/api/arena',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:$('arena-name').value,preset:preset||'',text:preset?'':$('arena-text').value})})).json();
+    $('arena-result').innerHTML=r.ok?('<b>'+esc(r.entry.verdict)+'</b> · score <b>'+r.entry.score+'</b><br><span class="sub">'+esc(r.isolation)+'</span>')
+      :'&#10005; '+esc(r.reason);
+    loadBoard(); }catch(e){ $('arena-result').textContent='Arena failed — check the server.'; }
+}
+$('arena-submit').onclick=()=>arenaSubmit('');
+$('issue').onclick=async()=>{
+  const r=await (await fetch('/api/approve/issue',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).json();
+  $('issued').innerHTML=r.ok?('Approval code <b class="mono">'+esc(r.code||'—')+'</b>'+
+    (r.step_up_code?' · step-up code <b class="mono">'+esc(r.step_up_code)+'</b>':'')+
+    '<br><span class="sub">'+esc(r.delivery)+' · expires in '+r.expires_in+'s · bound to draft hash</span>')
+    :'&#10005; '+esc(r.reason);
+  if(r.code) $('pin').value=r.code;
+  if(r.step_up_code) $('stepup').value=r.step_up_code;
+};
 $('run').onclick=()=>run('');
 $('run-custom').onclick=()=>run($('custom').value);
 $('approve').onclick=async()=>{
@@ -767,6 +999,7 @@ $('approve').onclick=async()=>{
     $('approval').innerHTML=(r.allowed?'&#10003; ':'&#10005; ')+esc(r.reason)+' · auth: '+esc(r.auth.method)
       +(r.held_blocked&&r.held_blocked.length?'<br>&#10005; Still held (step-up required): '+esc(r.held_blocked.join(', ')):'')
       + (r.pending_drafts||[]).map(d=>`<br>• ${esc(d.title)}: <b>${esc(d.status)}</b>`).join('');
+    if(r.connectors) renderPartners(r.connectors);
   }catch(e){ $('approval').textContent='Approval failed — check the server and try again.'; }
   $('approve').disabled=false;
 };
@@ -785,8 +1018,51 @@ state();
 </script></body></html>"""
 
 
+
+VERIFY_PAGE = r"""<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tinfoil Butler — receipt verifier</title>
+<style>body{font-family:-apple-system,"Segoe UI",Inter,Roboto,Arial,sans-serif;color:#211b33;
+background:#f6f4ef;font-size:17px;line-height:1.5;margin:0}
+.wrap{max-width:1100px;margin:0 auto;padding:40px}
+h1{font-size:44px;letter-spacing:-.02em}.panel{background:#fff;border:1px solid #ddd9e8;
+border-radius:4px;padding:24px 32px;margin-top:24px}
+.label{font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#59536b}
+.ok{color:#0f6b35;font-weight:800}.bad{color:#b42318;font-weight:800}
+table{border-collapse:collapse;width:100%}td,th{padding:8px 12px;border-bottom:1px solid #ddd9e8;text-align:left}
+.mono{font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+a{color:#6d28d9;font-weight:700}</style></head><body><div class="wrap">
+<p class="label">Tinfoil Butler · House Ledger</p>
+<h1>Receipt verifier</h1>
+<p>Live recomputation of the hash-chained receipt ledger, a tamper test on a copy,
+the connector grant matrix, and the no-keys-on-the-Sprite proof. <a href="/">&larr; back to the butler</a></p>
+<div id="out">Verifying…</div></div>
+<script>
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+fetch('/api/verify').then(r=>r.json()).then(v=>{
+ document.getElementById('out').innerHTML=
+ '<section class="panel"><p class="label">Hash chain</p><p class="'+(v.ledger_valid?'ok':'bad')+'">'+
+ (v.ledger_valid?'\u2713 Ledger valid':'\u2717 Ledger INVALID')+'</p><p>'+v.receipts+' receipts recomputed live.</p>'+
+ '<table><tr><th>#</th><th>Kind</th><th>Hash</th><th>Prev link</th><th>Hash check</th></tr>'+
+ v.checks.map(c=>'<tr><td>'+c.seq+'</td><td>'+esc(c.kind)+'</td><td class="mono">'+esc(c.hash)+'</td><td>'+
+ (c.prev_ok?'<span class="ok">\u2713</span>':'<span class="bad">\u2717</span>')+'</td><td>'+
+ (c.hash_ok?'<span class="ok">\u2713</span>':'<span class="bad">\u2717</span>')+'</td></tr>').join('')+'</table></section>'+
+ '<section class="panel"><p class="label">Tamper demo (on a copy)</p><p>'+
+ (v.tamper_demo.attempted?('Edited one receipt detail on a copy: chain now '+
+   (v.tamper_demo.valid_after_tamper?'<span class="bad">still valid \u2717</span>':'<span class="ok">INVALID \u2713 tampering caught</span>')+
+   '<br>'+esc(v.tamper_demo.note)):'No receipts yet — run the butler first.')+'</p></section>'+
+ '<section class="panel"><p class="label">Grant matrix</p><table><tr><th>Sprite</th><th>Grants</th><th>Box</th><th>Pinecone</th><th>Deepgram</th><th>WorkOS</th><th>Note</th></tr>'+
+ v.grant_matrix.map(g=>'<tr><td><b>'+esc(g.sprite)+'</b></td><td>'+esc(g.grants)+'</td><td>'+esc(g.box)+'</td><td>'+esc(g.pinecone)+
+ '</td><td>'+esc(g.deepgram)+'</td><td>'+esc(g.workos)+'</td><td>'+esc(g.note)+'</td></tr>').join('')+'</table></section>'+
+ '<section class="panel"><p class="label">Env-key proof</p><p>'+
+ (v.env_proof.count===0?'<span class="ok">\u2713</span> ':'<span class="bad">\u2717</span> ')+
+ esc(v.env_proof.verdict)+' (provider secret env vars: <b>'+v.env_proof.count+'</b>)</p></section>';
+}).catch(()=>{document.getElementById('out').textContent='Verification failed to load.';});
+</script></body></html>"""
+
 def main():
-    global BUTLER, MODE
+    global BUTLER, MODE, ARENA
     parser = argparse.ArgumentParser(description="Tinfoil Butler")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
     parser.add_argument("--host", default="0.0.0.0")
@@ -799,6 +1075,7 @@ def main():
     args = parser.parse_args()
     MODE = args.mode
     BUTLER = Butler(mode=args.mode, state_dir=args.state_dir)
+    ARENA = Arena(os.path.join(args.state_dir, "arena-leaderboard.json"))
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"Tinfoil Butler [{MODE}] serving on http://{args.host}:{args.port} "
           f"(state: {args.state_dir}, connectors: {BUTLER.connector_status()})",

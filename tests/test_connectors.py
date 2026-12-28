@@ -272,53 +272,23 @@ class PineconeAdapterTests(AdapterTestCase):
 
 
 class WorkOSAdapterTests(AdapterTestCase):
-    def test_live_authenticate_body_has_client_id_and_grant_type(self):
+    """WorkOS is direct AuthKit PKCE now (tests/test_workos_auth.py covers
+    the flow); the adapter only reports configured-ness and refuses to
+    verify bare credentials at the gate."""
+
+    def test_configured_by_default_staging_public_client(self):
+        adapter = WorkOSAdapter()
+        self.assertTrue(adapter.configured)
+        self.assertIn("staging", adapter.mode)
+        self.assertIn("unverified", adapter.mode)
+
+    def test_bare_pin_or_code_never_verifies(self):
         gateway = GatewayMock({"user": {"id": "user_1"}})
-        adapter = WorkOSAdapter(connection_id="conn_wo",
-                                client_id="client_123456789")
-        with mock.patch.object(connectors.urllib.request, "urlopen", gateway):
-            result = adapter.verify_owner("auth-code-abc")
-        req = gateway.last
-        self.assertEqual(
-            req.full_url,
-            "http://sprite.internal/v1/gateway/workos/conn_wo/"
-            "user_management/authenticate")
-        self.assert_no_auth(req)
-        self.assertEqual(gateway.last_json(),
-                         {"client_id": "client_123456789",
-                          "grant_type": "authorization_code",
-                          "code": "auth-code-abc"})
-        self.assertNotIn(b"secret", req.data)
-        self.assertTrue(result["verified"])
-        self.assertTrue(adapter.live)
-
-    def test_client_id_from_env_and_unverified_user(self):
-        os.environ["TINFOIL_WORKOS_CLIENT_ID"] = "client_env"
-        gateway = GatewayMock({"error": "invalid_grant"})
-        adapter = WorkOSAdapter(connection_id="conn_wo")
-        with mock.patch.object(connectors.urllib.request, "urlopen", gateway):
-            result = adapter.verify_owner("stale-code")
-        self.assertEqual(gateway.last_json()["client_id"], "client_env")
-        self.assertFalse(result["verified"])
-
-    def test_connection_without_client_id_never_falls_back_to_demo_pin(self):
-        gateway = GatewayMock({"user": {"id": "user_1"}})
-        adapter = WorkOSAdapter(connection_id="conn_wo")
-        with mock.patch.object(connectors.urllib.request, "urlopen", gateway):
-            result = adapter.verify_owner("2468")  # the public demo PIN
-        self.assertEqual(gateway.requests, [])
-        self.assertFalse(adapter.live)
-        self.assertFalse(result["verified"])
-        self.assertIn("TINFOIL_WORKOS_CLIENT_ID", result["method"])
-
-    def test_stub_pin_unchanged_without_connection_id(self):
-        gateway = GatewayMock({})
         adapter = WorkOSAdapter(client_id="client_123456789")
         with mock.patch.object(connectors.urllib.request, "urlopen", gateway):
-            self.assertTrue(adapter.verify_owner("2468")["verified"])
-            self.assertFalse(adapter.verify_owner("0000")["verified"])
+            self.assertFalse(adapter.verify_owner("2468")["verified"])
+            self.assertFalse(adapter.verify_owner("auth-code-abc")["verified"])
         self.assertEqual(gateway.requests, [])
-        self.assertIn("stub", adapter.mode)
 
 
 class LabellingTests(AdapterTestCase):

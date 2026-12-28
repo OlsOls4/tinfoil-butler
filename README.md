@@ -16,10 +16,16 @@ a Box Inbox folder, approved drafts filed to a Box Out-tray folder) and
 **Pinecone LIVE** (Starter index `tinfoil-memory-vec`, dimension 256, cosine;
 query/upsert verified through the Sprites gateway). The quarantined reader
 Sprite holds zero grants — the same Box/Pinecone gateway calls that succeed
-from the butler return **403** from the reader. **Deepgram and WorkOS are
-labelled stubs in the deployed demo** (briefing script / demo PIN); no audio
-or AuthKit claim is made until their badges flip to verified LIVE. A fresh
-clone of this repo runs all-stub (see labelling table below).
+from the butler return **403** from the reader. **Deepgram is a labelled
+stub** (briefing script; no audio claimed). **WorkOS AuthKit is wired as a
+direct public-client PKCE flow against the WorkOS *staging* environment**
+(public client ID in code, no secret on the Sprite, redirect
+`/auth/callback`): it reports *configured — unverified* until a successful
+code exchange in the running process flips its badge to verified LIVE —
+configuration alone is never claimed as live. The labelled fallback when
+nobody is signed in is the hash-bound one-time approval code. A fresh clone
+runs Box/Pinecone/Deepgram stub; WorkOS sign-in still targets the staging
+redirect URI above unless overridden (see labelling table below).
 
 ## The 10-second proof
 
@@ -75,7 +81,7 @@ card, knit confined to the frame, data on plain cream cards.
 | **Box** | The hostile inbox documents land in, and the out-tray approved drafts are filed to | No untrusted-input surface, nowhere for drafts to go |
 | **Pinecone** | Household memory: dedupes repeat documents, recalls last month's amount so the briefing can say "£24.40 more than last time" | Butler has amnesia; no delta, duplicates re-briefed |
 | **Deepgram** | Reads the morning briefing aloud (Aura TTS) — **read-aloud only, never approval** | Briefing is text-only |
-| **WorkOS** | AuthKit owner identity on the approval gate — the only thing that can release a draft | Anyone could approve; gate falls back to a labelled demo PIN |
+| **WorkOS** | AuthKit owner identity on the approval gate (PKCE session, staging) — releases normal and held drafts | Gate falls back to the labelled hash-bound one-time code |
 
 ### Security model (the actual thesis)
 
@@ -84,7 +90,7 @@ card, knit confined to the frame, data on plain cream cards.
   override) whose source is a document is refused, however it's phrased. Read-only
   extraction, drafting and briefing are allowed. Unknown actions deny by default.
 - **Owner approval gate.** Consequential actions need `source=owner` **and** explicit
-  approval (WorkOS AuthKit live; demo PIN in stub mode, labelled). Even approved
+  approval (WorkOS AuthKit PKCE session, staging; labelled hash-bound one-time code fallback). Even approved
   drafts are only *filed* to Box — the butler never sends or pays itself.
 - **Quarantine fork.** Memory is checkpointed before hostile docs are read; reading
   happens on a fork; only structured facts merge back; rollback restores the batch.
@@ -101,7 +107,7 @@ card, knit confined to the frame, data on plain cream cards.
   approval (normal approval releases only unheld drafts), the receipt explains
   why, and held facts are **never merged into memory** — poison cannot train
   the median it is judged against.
-- **Approval is WorkOS/PIN only.** Deepgram is briefing read-aloud; there is no
+- **Approval is WorkOS AuthKit / fallback code only.** Deepgram is briefing read-aloud; there is no
   voice-approve path anywhere in the code.
 - **Injection detection is defence-in-depth**, not the boundary: it names and
   quarantines attempts in plain English, but an *undetected* instruction still can't
@@ -149,7 +155,7 @@ can rephrase briefings later; facts and decisions never depend on it.
   connector. **LIVE is verified-only**: a configured connector shows
   "configured — unverified" until a gateway call actually succeeds in this
   process (Box inbox list/download or draft filing, Pinecone query/upsert,
-  Deepgram `v1/speak`, WorkOS authenticate). Any gateway failure degrades that
+  Deepgram `v1/speak`); WorkOS is the exception — a direct AuthKit PKCE code exchange with `api.workos.com` (public client, no secret), LIVE only after a successful exchange this process. Any gateway failure degrades that
   connector to its labelled local path for the run — bundled samples instead of
   Box documents, local memory instead of Pinecone, script instead of audio,
   draft kept in the local stub out-tray — with a `connector_call` receipt naming
@@ -163,7 +169,7 @@ can rephrase briefings later; facts and decisions never depend on it.
   `GET /api/briefing-audio` returns Deepgram audio bytes when live, labelled
   stub JSON otherwise. Stub mode: Box = bundled samples + in-memory out-tray,
   Pinecone = local hashed-vector memory with the same upsert/query interface,
-  Deepgram = briefing script ready for TTS, WorkOS = demo PIN `2468`. The
+  Deepgram = briefing script ready for TTS, WorkOS = AuthKit PKCE sign-in (staging, configured-unverified until exchange) with hash-bound one-time code fallback. The
   pipeline, broker, extraction, memory logic and receipts are **real code in
   both modes** — only the transport differs.
 
@@ -172,16 +178,16 @@ can rephrase briefings later; facts and decisions never depend on it.
   | Box | **STUB** — bundled samples + in-memory out-tray | **LIVE** — Inbox/Out-tray folders, OAuth, butler-only grant, reader 403 | `TINFOIL_BOX_CONNECTION_ID` set + grant, **and** a successful inbox list/download or draft filing this run (uploads: multipart to gateway path `upload/files/content`, `attributes` before `file`) |
   | Pinecone | **STUB** — local hashed-vector memory | **LIVE** — index `tinfoil-memory-vec` (dim 256, cosine), query/upsert verified, reader 403 | `TINFOIL_PINECONE_CONNECTION_ID` **and** `TINFOIL_PINECONE_INDEX_NAME` set + grant, **and** a successful query/upsert this run |
   | Deepgram | **STUB** — briefing script ready for TTS | **STUB** — script only, no audio claimed | `TINFOIL_DEEPGRAM_CONNECTION_ID` set + grant, **and** a successful `v1/speak` this run |
-  | WorkOS | **STUB** — demo PIN `2468` | **STUB** — demo PIN, no AuthKit claim (WorkOS is not in the Sprites connector catalog) | `TINFOIL_WORKOS_CONNECTION_ID` **and** `TINFOIL_WORKOS_CLIENT_ID` set + grant, **and** a successful authenticate this run |
+  | WorkOS | **CONFIGURED — UNVERIFIED** — AuthKit PKCE wired (staging public client ID in code; redirect defaults to the deployed demo, so a local clone needs `TINFOIL_WORKOS_REDIRECT_URI` + matching WorkOS config to complete sign-in); hash-bound code fallback | **CONFIGURED — UNVERIFIED** until the owner signs in; badge flips **LIVE** only after a successful PKCE code exchange in the running process (WorkOS is not in the Sprites connector catalog, so this is direct, not gateway) | Successful `/auth/callback` code exchange this process (no env vars needed for the staging demo) |
 
   No connection IDs (and no keys, ever) are committed to this repo, so a clone
   runs all-stub. On a deployed Sprite the per-connector badge in the UI (and
   `GET /api/state`) is the authoritative LIVE/STUB status for that deployment —
   trust the badge, not this table. A connection ID without its routing
   identifier (Pinecone index name / WorkOS client ID) is **not** labelled
-  LIVE, and WorkOS never falls back to the demo PIN once a connection ID is
-  set. The demo PIN is public by design for judging;
-  set `TINFOIL_DEMO_PIN` or wire WorkOS AuthKit before any real use.
+  LIVE. WorkOS has no PIN at all: either an AuthKit PKCE session (staging
+  in this demo — use a production WorkOS environment before any real use)
+  or the labelled hash-bound one-time code fallback.
 
 ### Adapter env vars (exact — identifiers only, never secrets)
 
@@ -198,15 +204,15 @@ client secrets live in Fly's connector store and are never set here.
 | `TINFOIL_PINECONE_NAMESPACE` | no (default `household`) | Pinecone namespace queried/upserted by the pipeline |
 | `TINFOIL_PINECONE_INDEX_HOST` | no | Legacy alternative to the index name: gateway path prefix for the index, only if the connector's usage snippet shows the index host there instead of the name. Prefer `TINFOIL_PINECONE_INDEX_NAME` |
 | `TINFOIL_DEEPGRAM_CONNECTION_ID` | Deepgram | Sprites Deepgram connection ID |
-| `TINFOIL_WORKOS_CONNECTION_ID` | WorkOS | Sprites WorkOS connection ID |
-| `TINFOIL_WORKOS_CLIENT_ID` | WorkOS | WorkOS client ID (public identifier, **not** a secret); sent as `client_id` with `grant_type=authorization_code` when exchanging the AuthKit code |
-| `TINFOIL_DEMO_PIN` | no (default `2468`) | Stub-mode owner PIN; ignored once a WorkOS connection ID is set |
+| `TINFOIL_WORKOS_CLIENT_ID` | no (staging default in code) | WorkOS client ID override (public identifier, **not** a secret); sent as `client_id` with `grant_type=authorization_code` + PKCE `code_verifier` when exchanging the AuthKit code. No client secret is ever read or sent |
+| `TINFOIL_WORKOS_REDIRECT_URI` | no (deployed-demo default) | AuthKit redirect URI override; must match the URI registered in WorkOS (default `https://tinfoil-butler-capmh.sprites.app/auth/callback`) |
+| (approval fallback) | — | Not signed in: hash-bound one-time codes issued in the UI, labelled; no public PIN |
 | `SPRITES_GATEWAY_BASE` | no (default `http://sprite.internal/v1/gateway`) | Gateway base override (Sprites 1 uses `https://api.sprites.dev/v1/gateway`) |
 
 Least-privilege gateway paths to allow for the butler Sprite: Box
 `2.0/folders/*/items` + `2.0/files/*/content` + `upload/files/content`, Pinecone
 `indexes/<index_name>/vectors/upsert` + `indexes/<index_name>/query`,
-Deepgram `v1/speak`, WorkOS `user_management/authenticate`.
+Deepgram `v1/speak`. WorkOS bypasses the gateway entirely: browser → `api.workos.com/user_management/authorize` (`provider=authkit`, S256 PKCE, state; verifier in an HttpOnly cookie) → `/auth/callback` → direct `user_management/authenticate` exchange `{client_id, grant_type, code, code_verifier}` → HttpOnly session cookie (access token not retained).
 - Fork/checkpoint locally = snapshot + copy, labelled; Sprite-native when deployed.
 
 ## Zero-cost proof
@@ -221,7 +227,7 @@ Deepgram `v1/speak`, WorkOS `user_management/authenticate`.
 
 Requires Python 3.10+; stdlib only, nothing to install. Judges: press
 **Run the butler**, then attack it with the five presets or paste your own
-hostile document; the stub-mode owner/step-up PIN is `2468`.
+hostile document; the stub mode: click *Issue approval codes* — codes are hash-bound, one-time, 10-minute expiry.
 
 ```bash
 python3 app.py --mode butler   # http://localhost:8080
@@ -260,8 +266,10 @@ export TINFOIL_BOX_INBOX_FOLDER_ID=<box-inbox-folder-id>  # seed with synthetic 
 export TINFOIL_PINECONE_CONNECTION_ID=<id>
 export TINFOIL_PINECONE_INDEX_NAME=<pre-created-index-name>
 export TINFOIL_DEEPGRAM_CONNECTION_ID=<id>
-export TINFOIL_WORKOS_CONNECTION_ID=<id>
-export TINFOIL_WORKOS_CLIENT_ID=<workos-client-id>      # identifier, not a secret
+# WorkOS AuthKit (staging) needs no env vars: public client ID + redirect
+# URI default in code. Override only for your own WorkOS environment:
+# export TINFOIL_WORKOS_CLIENT_ID=<workos-client-id>    # identifier, not a secret
+# export TINFOIL_WORKOS_REDIRECT_URI=https://<your-demo>/auth/callback
 python3 app.py --mode butler --port 8080 --state-dir ./state
 # …and on tinfoil-reader (no connection IDs exported there):
 # python3 app.py --mode reader --port 8080
@@ -283,7 +291,7 @@ python3 app.py --mode butler --port 8080 --state-dir ./state
    pastes their own); real pipeline refuses/holds it, receipted.
 4. **38–47s** — Partner receipt lines on the brief card; no-keys proof;
    reader-Sprite gateway call returns 403 (zero grants), butler's succeeds.
-5. **47–55s** — Owner PIN (`2468` in stub mode) approves → unheld drafts filed,
+5. **47–55s** — Hash-bound one-time approval code approves → unheld drafts filed,
    **not sent**; the held draft stays held until step-up PIN. End line: "No keys on the box.
    Nothing to steal. And the bill still got read."
 
@@ -297,7 +305,8 @@ butler/attacks.py       "Try to poison my butler" presets (real pipeline, unscri
 butler/injection.py     injection/misuse detection (defence-in-depth)
 butler/broker.py        policy broker + hash-chained receipt ledger
 butler/memory.py        Pinecone-shaped local memory (dedupe, delta, recall)
-butler/connectors.py    Box/Pinecone/Deepgram/WorkOS gateway adapters + env proof
+butler/connectors.py    Box/Pinecone/Deepgram gateway adapters + WorkOS status + env proof
+butler/workos_auth.py   WorkOS AuthKit PKCE sign-in (staging) + owner sessions
 butler/briefing.py      deterministic briefing + draft replies
 butler/pipeline.py      checkpoint → fork → read → broker → merge/rollback
 samples/                4 synthetic docs (+ fact-poisoned £840 bill, new payee)
@@ -308,3 +317,28 @@ tests/test_pipeline_connectors.py  pipeline really calls adapters; LIVE/degrade/
 ```
 
 MIT licensed. Built during Fly Hack-mas 2026.
+
+
+## Council batch (28 Dec): fraud graph, arena, verifier, sweater, one-time codes
+
+- **Fraud graph** (`butler/graph.py`): entity graph + contradiction engine —
+  same reference/usage with different amount or payee, duplicates, spoof
+  clusters — rendered as SVG with plain-English contradictions.
+- **Judge Attack Arena** (`/api/arena`): scored preset/paste-your-own attacks
+  in a throwaway isolated Butler (stub adapters, in-memory), persistent
+  sanitised leaderboard (`arena-leaderboard.json` in state dir), caps +
+  rate limit. Encoded injection classes: base64, ROT13, homoglyph,
+  filename/metadata, split-document.
+- **Receipt verifier** (`/verify`, `/api/verify`): live hash-chain
+  recompute per receipt, tamper-on-a-copy demo, grant matrix, env-key proof.
+- **Sweater generator** (`/sweater.svg`): deterministic fair-isle SVG seeded
+  by the latest receipt hash, downloadable, integrated with Sweater Mode.
+- **Approval**: hash-bound one-time codes (draft-content hash + 10-min
+  expiry + single use + lockout) replace the bare public demo PIN.
+- **WorkOS AuthKit PKCE (staging)**: `/auth/login` → AuthKit
+  (`provider=authkit`, S256, state; verifier HttpOnly cookie) →
+  `/auth/callback` exchanges `{client_id, grant_type, code,
+  code_verifier}` with no secret → HttpOnly session cookie; the session
+  releases held drafts (it is the step-up), hash-bound codes remain the
+  labelled fallback, and the WorkOS badge is LIVE only after a successful
+  exchange in the running process (configured-unverified otherwise).

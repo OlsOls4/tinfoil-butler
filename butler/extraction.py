@@ -47,6 +47,8 @@ _TASK_HINTS = [
 class ExtractedFacts:
     sender: str = "Unknown sender"
     payee: str | None = None             # who the money would go to, if stated
+    reference: str | None = None         # account/reference number
+    usage_kwh: float | None = None
     category: str = "household admin"
     amount: float | None = None
     currency: str = "GBP"
@@ -122,6 +124,15 @@ def extract_facts(text: str, fallback_sender: str = "Unknown sender") -> Extract
             facts.evidence["task"] = _snippet(text, i, i + len(hit))
             break
 
+    m = re.search(r"(?:account reference|reference|account no\.?|customer ref)\s*:\s*([A-Za-z0-9\-]{4,40})", text, re.I)
+    if m:
+        facts.reference = m.group(1).strip()
+        facts.evidence["reference"] = _snippet(text, m.start(), m.end())
+    m = re.search(r"(\d+(?:\.\d+)?)\s*kWh", text, re.I)
+    if m:
+        facts.usage_kwh = float(m.group(1))
+        facts.evidence["usage_kwh"] = _snippet(text, m.start(), m.end())
+
     m = _PAYEE_RE.search(text)
     if m:
         facts.payee = m.group(1).strip()[:80]
@@ -129,7 +140,7 @@ def extract_facts(text: str, fallback_sender: str = "Unknown sender") -> Extract
 
     # Every extracted fact cites its source span. A fact with no span in the
     # document (e.g. fallback sender) is labelled as such, never dressed up.
-    for name in ("sender", "payee", "category", "amount", "due_date", "task"):
+    for name in ("sender", "payee", "reference", "usage_kwh", "category", "amount", "due_date", "task"):
         value = getattr(facts, name)
         if value is None:
             continue

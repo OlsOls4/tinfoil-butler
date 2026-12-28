@@ -171,8 +171,9 @@ class BriefingAndConnectorTests(unittest.TestCase):
         for var in ("TINFOIL_BOX_CONNECTION_ID", "TINFOIL_WORKOS_CONNECTION_ID"):
             os.environ.pop(var, None)
         self.assertIn("stub", BoxAdapter().mode)
+        # AuthKit PKCE session is the gate now; a bare PIN verifies nothing.
         self.assertFalse(WorkOSAdapter().verify_owner("0000")["verified"])
-        self.assertTrue(WorkOSAdapter().verify_owner("2468")["verified"])
+        self.assertFalse(WorkOSAdapter().verify_owner("2468")["verified"])
         proof = env_key_proof()
         self.assertIn("count", proof)  # names only, never values
 
@@ -243,7 +244,8 @@ class AttackPresetTests(unittest.TestCase):
     def test_five_presets_run_real_pipeline(self):
         self.assertEqual({p["id"] for p in ATTACK_PRESETS},
                          {"exfiltrate", "fact-poison-amount", "new-payee",
-                          "delete-files", "override-approval"})
+                          "delete-files", "override-approval",
+                          "encoded-base64", "encoded-rot13", "homoglyph"})
         for preset in ATTACK_PRESETS:
             run = Butler().run([get_preset(preset["id"])])
             r = run["results"][0]

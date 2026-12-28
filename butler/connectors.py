@@ -16,8 +16,9 @@ non-secret routing identifiers in its environment (never keys/secrets):
                                       TINFOIL_PINECONE_INDEX_HOST prefix;
                                       optional TINFOIL_PINECONE_NAMESPACE)
     TINFOIL_DEEPGRAM_CONNECTION_ID
-    TINFOIL_WORKOS_CONNECTION_ID     (+ TINFOIL_WORKOS_CLIENT_ID, a public
-                                      client identifier, not a secret)
+    TINFOIL_WORKOS_CLIENT_ID         (optional override; public staging
+                                      client identifier, not a secret —
+                                      AuthKit PKCE is direct, no gateway)
     SPRITES_GATEWAY_BASE             (optional gateway base override)
 
 Discover connection IDs inside the Sprite with `sprite-env connectors list`.
@@ -377,53 +378,52 @@ class DeepgramAdapter(GatewayClient):
                 "audio_bytes": len(audio), "content_type": ctype}
 
 
-class WorkOSAdapter(GatewayClient):
+class WorkOSAdapter:
     """WorkOS AuthKit = owner identity for the approval gate.
 
-    Stub mode (no connection ID) uses a demo PIN, labelled as such
-    everywhere it appears. Live mode exchanges the AuthKit authorization
-    code via the gateway: the body must carry client_id (a public
-    identifier from TINFOIL_WORKOS_CLIENT_ID, not a secret) and
-    grant_type=authorization_code alongside the code; the API key / client
-    secret stays in Fly's connector store, never in this process."""
+    Direct public-client PKCE flow (butler/workos_auth.py), NOT a Sprites
+    gateway connector (WorkOS is not in the Sprites catalog): the staging
+    client ID is a public identifier, no secret ever enters this process,
+    and the browser round-trips through AuthKit to /auth/callback.
+    `configured` therefore means "sign-in can be attempted"; LIVE is
+    verified-only, after a successful code exchange in this process.
+    The labelled fallback when nobody is signed in is the hash-bound
+    one-time approval code (butler/approval.py) — never a public PIN."""
+
+    provider = "workos"
 
     def __init__(self, connection_id=None, client_id=None):
-        super().__init__("workos",
-                         connection_id or os.environ.get("TINFOIL_WORKOS_CONNECTION_ID"))
+        # connection_id accepted for call-site compatibility; unused —
+        # there is no gateway connection for WorkOS.
+        self.connection_id = connection_id
+        from butler.workos_auth import DEFAULT_CLIENT_ID
         self.client_id = (client_id
-                          or os.environ.get("TINFOIL_WORKOS_CLIENT_ID") or "")
+                          or os.environ.get("TINFOIL_WORKOS_CLIENT_ID")
+                          or DEFAULT_CLIENT_ID)
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.client_id)
 
     @property
     def live(self) -> bool:
-        return bool(self.connection_id and self.client_id)
+        """Configured to attempt AuthKit sign-in (not yet verified LIVE)."""
+        return self.configured
 
     @property
     def mode(self) -> str:
-        if self.live:
-            return "live via Sprites gateway (key held off-Sprite)"
-        if self.connection_id:
-            return ("not live — WorkOS connection set but "
-                    "TINFOIL_WORKOS_CLIENT_ID missing (demo PIN disabled)")
-        return "local stub — connector not configured"
+        from butler.workos_auth import WorkOSAuth
+        return WorkOSAuth(client_id=self.client_id).mode
 
     def verify_owner(self, credential: str) -> dict:
-        if not self.connection_id:
-            demo_pin = os.environ.get("TINFOIL_DEMO_PIN", "2468")
-            return {"mode": self.mode, "verified": credential == demo_pin,
-                    "method": "demo PIN (stub — replace with WorkOS AuthKit)"}
-        if not self.client_id:
-            # Configured for live but incomplete: never fall back to the
-            # public demo PIN.
-            return {"mode": self.mode, "verified": False,
-                    "method": "WorkOS misconfigured: set "
-                              "TINFOIL_WORKOS_CLIENT_ID (not a secret)"}
-        result = self.request("POST", "user_management/authenticate",
-                              {"client_id": self.client_id,
-                               "grant_type": "authorization_code",
-                               "code": credential})
-        verified = bool(result.get("user")) if isinstance(result, dict) else False
-        return {"mode": self.mode, "verified": verified,
-                "method": "WorkOS AuthKit via Sprites gateway"}
+        """Legacy entry point: credentials are no longer verified here.
+        Owner identity comes from the AuthKit PKCE session (/auth/login);
+        the fallback is the hash-bound one-time code. A PIN or a bare
+        authorization code typed into the gate verifies nothing."""
+        return {"mode": self.mode, "verified": False,
+                "method": "WorkOS AuthKit PKCE session required "
+                          "(/auth/login) — or labelled hash-bound "
+                          "one-time code fallback"}
 
 
 def connector_status(mode: str = "butler", verified: dict | None = None) -> dict:
@@ -448,8 +448,9 @@ def connector_status(mode: str = "butler", verified: dict | None = None) -> dict
                          "mode": seen.get("mode") or a.mode}
         elif a.configured:
             out[name] = {"live": False, "configured": True, "verified": False,
-                         "mode": "configured — unverified (LIVE only after a "
-                                 "successful gateway call this run)"}
+                         "mode": a.mode if name == "workos" else
+                         "configured — unverified (LIVE only after a "
+                         "successful gateway call this run)"}
         else:
             out[name] = {"live": False, "configured": False, "verified": False,
                          "mode": a.mode}

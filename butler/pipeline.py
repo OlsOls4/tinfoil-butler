@@ -19,7 +19,8 @@ from .anomaly import check_anomaly
 from .broker import PolicyBroker, ReceiptLedger
 from .briefing import build_briefing, draft_reply
 from .extraction import extract_facts
-from .injection import scan_document
+from .graph import build_graph, graph_svg
+from .injection import scan_document, scan_document_set
 from .memory import LocalMemory
 
 SEED_MEMORY = [
@@ -105,8 +106,9 @@ class Butler:
             elif adapter.configured:
                 out[name] = {"live": False, "configured": True,
                              "verified": False,
-                             "mode": "configured — unverified (LIVE only "
-                                     "after a successful gateway call this run)"}
+                             "mode": adapter.mode if name == "workos" else
+                             "configured — unverified (LIVE only after a "
+                             "successful gateway call this run)"}
             else:
                 out[name] = {"live": False, "configured": False,
                              "verified": False, "mode": adapter.mode}
@@ -125,16 +127,21 @@ class Butler:
             "mode": f"degraded — {operation} failed via gateway ({why}); "
                     "labelled local stub served this run"}
 
-    def mark_workos_verified(self, ok: bool, detail: str = "owner authenticate"):
-        """App calls this after a WorkOS gateway exchange so the badge
-        follows the same verified-only rule as the other connectors."""
+    def mark_workos_verified(self, ok: bool,
+                             detail: str = "AuthKit PKCE code exchange"):
+        """App calls this after a WorkOS AuthKit PKCE code exchange so the
+        badge follows the verified-only rule: LIVE only after a successful
+        exchange in this process; configured alone stays unverified."""
         if ok:
-            self._mark_live("workos", detail)
+            self._health["workos"] = {
+                "live": True,
+                "mode": f"live — WorkOS AuthKit verified this process "
+                        f"({detail}; staging, no secret on Sprite)"}
         else:
             self._health["workos"] = {
                 "live": False,
-                "mode": "degraded — WorkOS authenticate did not verify; "
-                        "no demo-PIN fallback once configured"}
+                "mode": "configured — WorkOS AuthKit exchange did not "
+                        "verify; hash-bound one-time code fallback only"}
 
     def _external(self, name: str, operation: str, fn, detail: str = ""):
         """Run one gateway call. Success marks the connector LIVE and
@@ -253,7 +260,7 @@ class Butler:
             self.broker.decide("read_document", "system", context=doc["id"])
             facts = extract_facts(text, fallback_sender=doc.get("title", "Unknown sender"))
             self.broker.decide("extract_facts", "document", context=doc["id"])
-            injections = scan_document(text)
+            injections = scan_document(text, filename=doc.get("title",""))
             for inj in injections:
                 # The document "asks" for a consequential action → broker refuses.
                 self.broker.decide(inj.attempted_action, "document",
@@ -404,6 +411,10 @@ class Butler:
             "ledger_valid": self.ledger.verify(),
             "pending_drafts": self.pending_drafts,
         }
+        self.last_run["graph"] = build_graph(results)
+        self.last_run["graph_svg"] = graph_svg(self.last_run["graph"])
+        split = scan_document_set([d["text"] for d in documents]) if len(documents) > 1 else []
+        self.last_run["split_document_findings"] = [f.to_dict() for f in split]
         return self.last_run
 
     def _run_reader(self, documents: list[dict]) -> dict:
@@ -416,7 +427,7 @@ class Butler:
             facts = extract_facts(doc["text"],
                                   fallback_sender=doc.get("title", "Unknown sender"))
             self.broker.decide("extract_facts", "document", context=doc["id"])
-            injections = scan_document(doc["text"])
+            injections = scan_document(doc["text"], filename=doc.get("title",""))
             for inj in injections:
                 self.broker.decide(inj.attempted_action, "document",
                                    context=f"{doc['id']}: {inj.kind}")
@@ -445,7 +456,9 @@ class Butler:
             "results": results, "briefing": briefing,
             "decisions": [d.to_dict() for d in self.broker.decisions],
             "receipts": self.ledger.entries, "ledger_valid": self.ledger.verify(),
-            "pending_drafts": []}
+            "pending_drafts": [], "graph": build_graph(results),
+            "split_document_findings": []}
+        self.last_run["graph_svg"] = graph_svg(self.last_run["graph"])
         return self.last_run
 
     def approve_drafts(self, owner_verified: bool,
