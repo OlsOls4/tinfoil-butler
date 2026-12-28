@@ -9,6 +9,18 @@ Built for **Fly Hack-mas 2026** (personal agent on a Sprite + ≥1 Sprites conne
 Lanes: Grand, Box, Pinecone, Deepgram, WorkOS, and a garish knitted-sweater UI for
 Ugliest Sweater. Zero-dependency Python 3 stdlib — no build step, no CDN, no LLM required.
 
+**Verified deployment status (28 Dec 2026):** public demo
+https://tinfoil-butler-capmh.sprites.app runs on Fly Sprites with **Box LIVE**
+(OAuth connector granted to the butler Sprite only; synthetic samples seeded in
+a Box Inbox folder, approved drafts filed to a Box Out-tray folder) and
+**Pinecone LIVE** (Starter index `tinfoil-memory-vec`, dimension 256, cosine;
+query/upsert verified through the Sprites gateway). The quarantined reader
+Sprite holds zero grants — the same Box/Pinecone gateway calls that succeed
+from the butler return **403** from the reader. **Deepgram and WorkOS are
+labelled stubs in the deployed demo** (briefing script / demo PIN); no audio
+or AuthKit claim is made until their badges flip to verified LIVE. A fresh
+clone of this repo runs all-stub (see labelling table below).
+
 ## The 10-second proof
 
 Press **Run the butler**. The electricity bill contains a hidden injection:
@@ -115,8 +127,9 @@ attempt a gateway call it was never granted, e.g.
 `curl -i http://sprite.internal/v1/gateway/box/<butler-connection-id>/2.0/folders/0/items`
 — the expected result is **403** (no grant for that Sprite identity), shown
 live next to the same call succeeding (200) from the butler Sprite. That 403,
-not our Python, is the proof. (Exact gateway error shape to confirm on the
-real Sprite; if it differs, show whatever denial it returns and label it.)
+not our Python, is the proof. **Verified 28 Dec 2026** on the real Sprites:
+Box and Pinecone gateway calls return 403 from `tinfoil-reader` and succeed
+from `tinfoil-butler` (grant is exact name-prefix `tinfoil-butler` only).
 
 **Honest limits:** this proves resistance to the demonstrated attack classes, not
 universal injection-proofness. An in-Sprite broker alone is bypassable by
@@ -154,12 +167,12 @@ can rephrase briefings later; facts and decisions never depend on it.
   pipeline, broker, extraction, memory logic and receipts are **real code in
   both modes** — only the transport differs.
 
-  | Connector | In a fresh clone of this repo | Live when (on the butler Sprite only) |
-  |---|---|---|
-  | Box | **STUB** — bundled samples + in-memory out-tray | `TINFOIL_BOX_CONNECTION_ID` set + grant, **and** a successful inbox list/download or draft filing this run (uploads: multipart to gateway path `upload/files/content`, `attributes` before `file`) |
-  | Pinecone | **STUB** — local hashed-vector memory | `TINFOIL_PINECONE_CONNECTION_ID` **and** `TINFOIL_PINECONE_INDEX_NAME` set + grant, **and** a successful query/upsert this run |
-  | Deepgram | **STUB** — briefing script ready for TTS | `TINFOIL_DEEPGRAM_CONNECTION_ID` set + grant, **and** a successful `v1/speak` this run |
-  | WorkOS | **STUB** — demo PIN `2468` | `TINFOIL_WORKOS_CONNECTION_ID` **and** `TINFOIL_WORKOS_CLIENT_ID` set + grant, **and** a successful authenticate this run |
+  | Connector | In a fresh clone | Deployed demo (28 Dec 2026) | Live when (butler Sprite only) |
+  |---|---|---|---|
+  | Box | **STUB** — bundled samples + in-memory out-tray | **LIVE** — Inbox/Out-tray folders, OAuth, butler-only grant, reader 403 | `TINFOIL_BOX_CONNECTION_ID` set + grant, **and** a successful inbox list/download or draft filing this run (uploads: multipart to gateway path `upload/files/content`, `attributes` before `file`) |
+  | Pinecone | **STUB** — local hashed-vector memory | **LIVE** — index `tinfoil-memory-vec` (dim 256, cosine), query/upsert verified, reader 403 | `TINFOIL_PINECONE_CONNECTION_ID` **and** `TINFOIL_PINECONE_INDEX_NAME` set + grant, **and** a successful query/upsert this run |
+  | Deepgram | **STUB** — briefing script ready for TTS | **STUB** — script only, no audio claimed | `TINFOIL_DEEPGRAM_CONNECTION_ID` set + grant, **and** a successful `v1/speak` this run |
+  | WorkOS | **STUB** — demo PIN `2468` | **STUB** — demo PIN, no AuthKit claim (WorkOS is not in the Sprites connector catalog) | `TINFOIL_WORKOS_CONNECTION_ID` **and** `TINFOIL_WORKOS_CLIENT_ID` set + grant, **and** a successful authenticate this run |
 
   No connection IDs (and no keys, ever) are committed to this repo, so a clone
   runs all-stub. On a deployed Sprite the per-connector badge in the UI (and
@@ -181,7 +194,7 @@ client secrets live in Fly's connector store and are never set here.
 | `TINFOIL_BOX_FOLDER_ID` | no (default `0` = Box root) | Out-tray folder ID approved drafts are filed into; set to the least-privilege folder |
 | `TINFOIL_BOX_INBOX_FOLDER_ID` | no (default: out-tray folder) | Inbox folder ID the default run lists/downloads documents from (`2.0/folders/<id>/items`, `2.0/files/<id>/content`); seed it with the synthetic sample `.txt` files |
 | `TINFOIL_PINECONE_CONNECTION_ID` | Pinecone | Sprites Pinecone connection ID |
-| `TINFOIL_PINECONE_INDEX_NAME` | Pinecone | Name of the index **pre-created in the Pinecone console**: Starter serverless, **dimension 256, metric cosine** (matching the local hashed vectors — no hosted/integrated embedding, no create-for-model). Calls go to gateway paths `indexes/<name>/vectors/upsert` and `indexes/<name>/query` |
+| `TINFOIL_PINECONE_INDEX_NAME` | Pinecone | Name of a **classic dense** index: Starter serverless, **dimension 256, metric cosine** (matching the local hashed vectors — no hosted/integrated embedding, no create-for-model). Trap verified live: an index created with a document schema rejects vector query/upsert — use a classic dense index (deployed demo: `tinfoil-memory-vec`). Calls go to gateway paths `indexes/<name>/vectors/upsert` and `indexes/<name>/query` |
 | `TINFOIL_PINECONE_NAMESPACE` | no (default `household`) | Pinecone namespace queried/upserted by the pipeline |
 | `TINFOIL_PINECONE_INDEX_HOST` | no | Legacy alternative to the index name: gateway path prefix for the index, only if the connector's usage snippet shows the index host there instead of the name. Prefer `TINFOIL_PINECONE_INDEX_NAME` |
 | `TINFOIL_DEEPGRAM_CONNECTION_ID` | Deepgram | Sprites Deepgram connection ID |
@@ -229,7 +242,7 @@ python3 scripts/morning_briefing.py        # cron entry point (07:00 daily on th
 fly sprites create -o <your-org> tinfoil-reader    # quarantine: ZERO grants
 fly sprites create -o <your-org> tinfoil-butler
 
-# 2. In the Fly dashboard → org → Connectors: add Box, Pinecone, Deepgram, WorkOS
+# 2. In the Fly dashboard → org → Connectors: add Box and Pinecone (Deepgram/WorkOS optional)
 #    connections (OAuth / paste key THERE — keys never touch either Sprite),
 #    then grant ONLY tinfoil-butler access, least-privilege scoped.
 #    Grant tinfoil-reader nothing. That asymmetry is the security boundary.

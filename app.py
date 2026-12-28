@@ -606,7 +606,7 @@ PAGE = r"""<!DOCTYPE html>
     <p>Drafts are never sent, paid or filed until the owner approves.
     <span class="badge">stub mode: demo PIN 2468</span> — live mode is WorkOS AuthKit.
     Held (anomalous) drafts need <strong>step-up</strong>: enter the PIN again in the second box.
-    Deepgram only reads the briefing aloud — voice never approves anything.</p>
+    Deepgram is read-aloud only (script while STUB) — voice never approves anything.</p>
     <div class="pin-row">
       <input id="pin" inputmode="numeric" placeholder="Owner PIN" aria-label="Owner PIN">
       <input id="stepup" inputmode="numeric" placeholder="Step-up PIN (held only)" aria-label="Step-up PIN">
@@ -631,7 +631,7 @@ PAGE = r"""<!DOCTYPE html>
 
 <footer><strong>How it works:</strong> reader Sprite (zero grants) extracts cited facts →
 anomaly check holds poisoned facts → policy broker blocks anything a document orders →
-memory dedupes &amp; recalls → Deepgram reads the briefing aloud → WorkOS/PIN owner
+memory dedupes &amp; recalls → Deepgram read-aloud (script while its badge says STUB) → WorkOS/PIN owner
 approves (step-up for holds) → receipts for all of it, persisted on disk.</footer>
 </div>
 <script>
