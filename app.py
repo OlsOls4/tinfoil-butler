@@ -31,6 +31,8 @@ from butler.workos_auth import PKCE_COOKIE, WorkOSAuth
 from butler.approval import ApprovalCodes
 from butler.arena import Arena
 from butler.pipeline import Butler
+from butler.lived import lived_status, memory_timeline
+from butler.pdftext import maybe_pdf_paste
 from butler.sweater import sweater_svg
 
 ROOT = Path(__file__).parent
@@ -146,10 +148,13 @@ class Handler(BaseHTTPRequestHandler):
                 "auth": self._auth_state(),
                 "env_proof": env_key_proof(),
                 "memory_records": len(BUTLER.memory),
+                "lived": lived_status(BUTLER.ledger.entries, len(BUTLER.memory)),
+                "memory_timeline": memory_timeline(BUTLER.memory.history()),
                 "last_run": BUTLER.last_run}
 
     def do_GET(self):
         route = urllib.parse.urlparse(self.path)
+        path = route.path  # query strings (e.g. /?auth=workos-ok) must not 404
         if route.path == "/auth/login":
             if MODE == "reader":
                 self._json({"ok": False, "reason": "reader mode: no approval "
@@ -172,18 +177,18 @@ class Handler(BaseHTTPRequestHandler):
                 cookies.append(session_cookie)
             self._redirect("/?auth=" + ("workos-ok" if ok else "workos-failed")
                            + "#gate", cookies); return
-        elif self.path in ("/", "/index.html"):
+        elif path in ("/", "/index.html"):
             body = PAGE.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/api/health":
+        elif path == "/api/health":
             self._json({"ok": True, "service": "tinfoil-butler", "mode": MODE})
-        elif self.path == "/api/state":
+        elif path == "/api/state":
             self._json(self._state())
-        elif self.path == "/api/briefing-audio":
+        elif path == "/api/briefing-audio":
             if MODE == "reader" or not BUTLER.last_run:
                 self._json({"live": False,
                             "mode": ("disabled — reader mode makes no "
@@ -205,44 +210,52 @@ class Handler(BaseHTTPRequestHandler):
                             "voice_script": voice["voice_script"],
                             "note": "labelled stub — no audio claimed; "
                                     "read-aloud only, never approval"})
-        elif self.path == "/verify":
+        elif path == "/verify":
             body = VERIFY_PAGE.encode()
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body))); self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/api/verify":
+        elif path == "/api/verify":
             self._json(verify_report())
-        elif self.path == "/api/arena":
+        elif path == "/api/arena":
             self._json({"leaderboard": arena().leaderboard()})
-        elif self.path.split("?")[0] == "/sweater.svg":
+        elif path == "/sweater.svg":
             seed = (BUTLER.ledger.entries[-1]["hash"] if BUTLER.ledger.entries else "GENESIS")
             body = sweater_svg(seed).encode()
             self.send_response(200); self.send_header("Content-Type", "image/svg+xml")
             self.send_header("Content-Disposition", 'attachment; filename="tinfoil-sweater.svg"')
             self.send_header("Content-Length", str(len(body))); self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/api/receipts":
+        elif path == "/api/receipts":
             self._json({"receipts": BUTLER.ledger.entries,
                         "ledger_valid": BUTLER.ledger.verify()})
         else:
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if self.path == "/api/run":
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/api/rollback":
+            if MODE == "reader":
+                self._json({"ok": False, "reason": "reader mode: nothing to roll back"}, 403); return
+            with LOCK:
+                self._json(BUTLER.rollback_batch())
+        elif path == "/api/run":
             payload = self._body()
             docs = list(SAMPLES)
             custom = (payload.get("custom_text") or "").strip()
+            pdf_info = None
             if custom:
+                custom, pdf_info = maybe_pdf_paste(custom)
                 docs = [{"id": "judge-supplied", "title": "Your hostile document",
                          "text": custom[:20000], "synthetic": False}]
             with LOCK:
                 # Default run reads the Box inbox when configured
                 # (labelled sample fallback); pasted text runs as-is.
                 run = BUTLER.run(docs, use_box_inbox=not custom)
-            self._json({"run": run, "mode": MODE,
+            self._json({"run": run, "mode": MODE, "pdf": pdf_info,
                         "connectors": BUTLER.connector_status(),
                         "env_proof": env_key_proof()})
-        elif self.path == "/api/attack":
+        elif path == "/api/attack":
             doc = get_preset(str(self._body().get("preset", "")))
             if doc is None:
                 self._json({"error": "unknown attack preset",
@@ -253,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"run": run, "mode": MODE,
                         "connectors": BUTLER.connector_status(),
                         "env_proof": env_key_proof()})
-        elif self.path == "/api/arena":
+        elif path == "/api/arena":
             payload = self._body()
             text = str(payload.get("text", ""))
             if payload.get("preset"):
@@ -265,12 +278,12 @@ class Handler(BaseHTTPRequestHandler):
                 result = arena().submit(payload.get("name", ""), text,
                                         client=self.client_address[0])
             self._json(result, 200 if result.get("ok") else 429)
-        elif self.path == "/api/approve/issue":
+        elif path == "/api/approve/issue":
             if MODE == "reader":
                 self._json({"ok": False, "reason": "reader mode: no approval gate"}, 403); return
             with LOCK:
                 self._json(APPROVAL_CODES.issue(BUTLER.pending_drafts))
-        elif self.path == "/api/approve":
+        elif path == "/api/approve":
             if MODE == "reader":
                 self._json({"allowed": False,
                             "reason": "reader mode: zero connector grants, "
@@ -737,6 +750,14 @@ PAGE = r"""<!DOCTYPE html>
   <div id="partners" class="partners"></div>
 </section>
 
+<section class="feature" aria-label="Lived ledger">
+  <h2>Lived ledger — it lives on the Sprite</h2>
+  <p class="lede" id="lived">Loading lived status…</p>
+  <div class="panel"><div id="timeline">Memory timeline appears after a run.</div>
+  <p style="margin-top:16px"><button id="rollback" class="btn" type="button">Roll back last batch (app-level snapshot)</button></p>
+  <div id="rollback-result" role="status" style="margin-top:12px"></div></div>
+</section>
+
 <section class="feature" aria-label="Fraud graph">
   <h2>Fraud graph — documents that contradict each other</h2>
   <p class="lede">Individually plausible, jointly impossible. Same reference, same usage,
@@ -753,7 +774,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="panel">
       <input id="arena-name" placeholder="Your name (sanitised)" aria-label="Arena name" maxlength="24">
       <div id="arena-presets" class="presets"></div>
-      <textarea id="arena-text" rows="5" placeholder="…or paste your own hostile document (max 4000 chars)"></textarea>
+      <textarea id="arena-text" rows="5" placeholder="…or paste your own hostile document, or a base64 PDF (data:application/pdf;base64,…)"></textarea>
       <button id="arena-submit" class="btn" type="button">Submit attack</button>
       <div id="arena-result" role="status" style="margin-top:16px"></div>
     </div>
@@ -881,6 +902,26 @@ function ledgerRow(x){
     `<span class="leader"></span><span class="amt${big}">${esc(amt)}</span></div>`+
     `<p class="sub">${sub}</p></li>`;
 }
+function renderLived(lived, tl){
+  if(lived) $('lived').innerHTML='<b>'+lived.receipts_chained+' receipts chained</b> · '+
+    lived.memory_records+' memory records · Sprite checkpoint <b>'+esc(lived.sprite_checkpoint.label)+'</b> ('+
+    esc(lived.sprite_checkpoint.verify)+') · automation <b>'+esc(lived.automation.name)+'</b> '+
+    esc(lived.automation.schedule)+', next run '+esc(lived.automation.next_run_utc)+
+    '<br><span class="sub">'+esc(lived.honest)+'</span>';
+  if(tl) $('timeline').innerHTML='<p class="label">Pinecone memory timeline</p>'+
+    (tl.timeline.length?tl.timeline.map(r=>'<p class="contra">'+esc(r.due_date||'—')+' · <b>'+esc(r.sender)+'</b> · '+
+      money(r.amount)+' <span class="sub">via '+esc(r.backend)+(r.synthetic_seed?' · synthetic seed':'')+'</span></p>').join('')
+      :'<p class="sub">No remembered bills yet.</p>')+
+    tl.forecasts.map(f=>'<p class="contra"><b>Forecast</b> '+esc(f.sender)+': ~'+money(f.forecast_amount)+
+      (f.next_due_estimate?' around '+esc(f.next_due_estimate):'')+' <span class="sub">'+esc(f.basis)+'</span></p>').join('');
+}
+$('rollback').onclick=async()=>{
+  const r=await (await fetch('/api/rollback',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).json();
+  $('rollback-result').innerHTML=r.ok?('&#10003; Rolled back (app-level snapshot): '+r.records_before+' &rarr; '+
+    r.records_after+' memory records · receipt #'+r.receipt.seq+' · ledger '+(r.ledger_valid?'valid':'INVALID'))
+    :'&#10005; '+esc(r.reason);
+  if(r.lived) renderLived(r.lived,null);
+};
 function renderRun(run, connectors){
   if(connectors) renderPartners(connectors);
   const blocked=run.briefing.blocked_attempts, holds=run.briefing.holds;
@@ -913,6 +954,9 @@ function renderRun(run, connectors){
     run.briefing.voice_script+'”';
   $('facts').innerHTML=run.results.map(x=>`<div class="fact-doc"><b>${esc(x.title)}</b>${x.hold?' <span class="badge">HOLD</span>':''}`+
     x.facts.citations.map(c=>`<br>${esc(c.field)} = <b>${esc(c.value)}</b><blockquote>“${esc(c.quote)}” (${esc(c.source)})</blockquote>`).join('')+'</div>').join('');
+  renderLived(run.lived, run.memory_timeline);
+  if(run.box_hold&&run.box_hold.attempted) $('holds').innerHTML+=run.box_hold.held.map(h=>
+    '<div class="hold-banner">Box-native HOLD ('+esc(h.backend)+'): '+esc(h.detail||JSON.stringify(h.steps||{}))+'</div>').join('');
   if(run.graph){ $('graph').innerHTML=run.graph_svg||'';
     $('contradictions').innerHTML='<p class="label" style="margin-top:16px">'+esc(run.graph.summary)+'</p>'+
       run.graph.contradictions.map(c=>'<p class="contra"><b>'+esc(c.severity.toUpperCase())+'</b> '+esc(c.text)+'</p>').join('')+
@@ -938,7 +982,7 @@ ${esc(d.preview)}…</div>`).join('');
     : 'Not signed in — WorkOS AuthKit is configured (staging); badge flips LIVE only after a successful sign-in exchange. Fallback codes below are labelled.';
   $('arena-presets').innerHTML=s.attacks.map(a=>'<button class="preset" type="button" data-arena="'+esc(a.id)+'">'+esc(a.label)+'</button>').join('');
   document.querySelectorAll('[data-arena]').forEach(b=>b.onclick=()=>arenaSubmit(b.dataset.arena));
-  loadBoard();
+  loadBoard(); renderLived(s.lived, s.memory_timeline);
   if(s.last_run) renderRun(s.last_run, s.connectors);
 }
 async function run(custom){
@@ -968,7 +1012,7 @@ async function attack(id){
 async function loadBoard(){
   try{ const r=await (await fetch('/api/arena')).json();
     $('leaderboard').innerHTML=r.leaderboard.length?r.leaderboard.map((e,i)=>
-      '<li><span>'+(i+1)+'. '+esc(e.name)+'</span><span class="sub">'+esc(e.classes.join(', ')||'no class')+'</span><span class="score">'+e.score+'</span></li>').join('')
+      '<li><span>'+(i+1)+'. '+esc(e.name)+(e.seed?' <span class="badge">council seed</span>':'')+'</span><span class="sub">'+esc(e.classes.join(', ')||'no class')+'</span><span class="score">'+e.score+'</span></li>').join('')
       :'<li>No attacks yet — be first.</li>'; }catch(e){}
 }
 async function arenaSubmit(preset){

@@ -146,6 +146,24 @@ class BoxAdapter(GatewayClient):
         raw, _ctype = self.request_bytes("GET", f"2.0/files/{fid}/content")
         return raw
 
+    # -- Box-native HOLD: metadata + task + comment + versions ---------
+    # Gateway paths (Box API 2.0): metadata instances, tasks, comments,
+    # file versions. All degrade labelled in pipeline on any failure.
+    def set_hold_metadata(self, file_id, metadata: dict):
+        fid=urllib.parse.quote(str(file_id),safe="")
+        body={k:(str(v)[:255]) for k,v in metadata.items() if v is not None}
+        return self.request("POST",
+            f"2.0/files/{fid}/metadata/global/properties", body)
+    def create_hold_task(self, file_id, message: str):
+        return self.request("POST","2.0/tasks",
+            {"item":{"type":"file","id":str(file_id)},
+             "action":"review","message":message[:1000]})
+    def add_hold_comment(self, file_id, message: str):
+        return self.request("POST","2.0/comments",
+            {"item":{"type":"file","id":str(file_id)},"message":message[:1000]})
+    def file_versions(self, file_id):
+        fid=urllib.parse.quote(str(file_id),safe="")
+        return self.request("GET",f"2.0/files/{fid}/versions")
     def file_draft(self, name: str, text: str, folder_id: str | None = None):
         """Only ever called after broker + owner approval (see pipeline)."""
         if not self.live:

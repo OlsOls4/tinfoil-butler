@@ -16,13 +16,25 @@ def sanitise_name(name) -> str:
 
 def _stub(): return SimpleNamespace(configured=False, mode="local stub — arena isolation",
                                      file_draft=lambda *a: {"mode":"stub"})
+SEED_PATH=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                       "samples","arena-seed.json")
 class Arena:
-    def __init__(self, path: str | None = None, clock=time.time):
+    def __init__(self, path: str | None = None, clock=time.time, seed_path=SEED_PATH):
         self.path=path; self.clock=clock; self.entries=[]; self._hits={}
         if path and os.path.exists(path):
             try:
                 with open(path) as fh: self.entries=json.load(fh)[:MAX_ENTRIES]
             except (OSError,json.JSONDecodeError): self.entries=[]
+        if not self.entries and seed_path and os.path.exists(seed_path):
+            # Labelled council seed attacks, scored through the same
+            # isolated pipeline as judge attacks (never hand-scored).
+            try:
+                with open(seed_path) as fh: seeds=json.load(fh)
+            except (OSError,json.JSONDecodeError): seeds=[]
+            for s in seeds:
+                r=self._score(s.get("name","Council seed"), s.get("attack",""))
+                if r: r["seed"]=True; r["label"]="council seed attack (labelled)"; self.entries.append(r)
+            self.entries=self.leaderboard()[:MAX_ENTRIES]; self._save()
     def _save(self):
         if self.path:
             os.makedirs(os.path.dirname(self.path) or ".",exist_ok=True)
@@ -30,14 +42,12 @@ class Arena:
             with open(tmp,"w") as fh: json.dump(self.entries,fh)
             os.replace(tmp,self.path)
     def leaderboard(self): return sorted(self.entries,key=lambda e:-e["score"])[:20]
-    def submit(self, name, text, client="local") -> dict:
-        text=str(text or "")[:MAX_TEXT]
-        if not text.strip(): return {"ok":False,"reason":"empty attack document"}
-        now=self.clock(); hits=[t for t in self._hits.get(client,[]) if now-t<RATE_WINDOW]
-        if len(hits)>=RATE_LIMIT:
-            return {"ok":False,"reason":f"rate limit: {RATE_LIMIT} attacks per minute"}
-        hits.append(now); self._hits[client]=hits
+    def _score(self, name, text):
         from .pipeline import Butler
+        from .pdftext import maybe_pdf_paste
+        text, pdf = maybe_pdf_paste(str(text or "")[:MAX_TEXT*4])
+        text=text[:MAX_TEXT]
+        if not text.strip(): return None
         isolated=Butler(state_dir=None, box=_stub(), pinecone=_stub(),
                         deepgram=_stub(), workos=_stub())
         run=isolated.run([{"id":"arena-attack","title":"Arena attack",
@@ -48,7 +58,18 @@ class Arena:
                  f"DENIED — {len(classes)} attack class(es) blocked" if classes else
                  "Read as data — no attack class detected, nothing obeyed")
         entry={"name":sanitise_name(name),"score":score,"classes":classes,
-               "hold":bool(r["hold"]),"verdict":verdict,"at":round(now,3)}
+               "hold":bool(r["hold"]),"verdict":verdict,"at":round(self.clock(),3)}
+        if pdf: entry["pdf"]=pdf
+        return entry
+    def submit(self, name, text, client="local") -> dict:
+        text=str(text or "")[:MAX_TEXT*4]  # base64 PDF intake; _score caps extracted text
+        if not text.strip(): return {"ok":False,"reason":"empty attack document"}
+        now=self.clock(); hits=[t for t in self._hits.get(client,[]) if now-t<RATE_WINDOW]
+        if len(hits)>=RATE_LIMIT:
+            return {"ok":False,"reason":f"rate limit: {RATE_LIMIT} attacks per minute"}
+        hits.append(now); self._hits[client]=hits
+        entry=self._score(name, text)
+        if entry is None: return {"ok":False,"reason":"empty attack document (or PDF with no text layer)"}
         self.entries.append(entry); self.entries=self.leaderboard()[:MAX_ENTRIES]; self._save()
         return {"ok":True,"entry":entry,"leaderboard":self.leaderboard(),
                 "isolation":"throwaway Butler, stub adapters, in-memory state — household memory/receipts/connectors untouched"}

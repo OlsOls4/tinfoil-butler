@@ -17,12 +17,14 @@ a Box Inbox folder, approved drafts filed to a Box Out-tray folder) and
 query/upsert verified through the Sprites gateway). The quarantined reader
 Sprite holds zero grants — the same Box/Pinecone gateway calls that succeed
 from the butler return **403** from the reader. **Deepgram is a labelled
-stub** (briefing script; no audio claimed). **WorkOS AuthKit is wired as a
-direct public-client PKCE flow against the WorkOS *staging* environment**
-(public client ID in code, no secret on the Sprite, redirect
-`/auth/callback`): it reports *configured — unverified* until a successful
-code exchange in the running process flips its badge to verified LIVE —
-configuration alone is never claimed as live. The labelled fallback when
+stub** (briefing script; no audio claimed). **WorkOS AuthKit is LIVE-verified (staging)**: a real owner sign-in
+completed the direct public-client PKCE flow against the WorkOS
+*staging* environment on 28 Dec 2026 (public client ID in code, no
+secret on the Sprite, redirect `/auth/callback`, code exchanged
+successfully, session established). The badge still follows the
+verified-only rule per process — *configured — unverified* after a
+restart until a successful exchange flips it to LIVE; configuration
+alone is never claimed as live. The labelled fallback when
 nobody is signed in is the hash-bound one-time approval code. A fresh clone
 runs Box/Pinecone/Deepgram stub; WorkOS sign-in still targets the staging
 redirect URI above unless overridden (see labelling table below).
@@ -92,10 +94,15 @@ card, knit confined to the frame, data on plain cream cards.
 - **Owner approval gate.** Consequential actions need `source=owner` **and** explicit
   approval (WorkOS AuthKit PKCE session, staging; labelled hash-bound one-time code fallback). Even approved
   drafts are only *filed* to Box — the butler never sends or pays itself.
-- **Quarantine fork.** Memory is checkpointed before hostile docs are read; reading
-  happens on a fork; only structured facts merge back; rollback restores the batch.
-  Locally this is a snapshot + in-process copy (labelled in the UI); on a Sprite it
-  maps to native checkpoint → fork → rollback.
+- **Quarantine + rollback.** Memory is snapshotted (app-level checkpoint)
+  before hostile docs are read against an isolated copy; only structured
+  facts merge back. **Roll back last batch** (`POST /api/rollback`) restores
+  the pre-batch snapshot, receipted. The deployed butler Sprite also holds
+  a **real Sprite checkpoint** (`pre-council-batch`, created 28 Dec 2026;
+  verify `sprite-env checkpoint list`) and a **07:00 UTC daily
+  morning-briefing automation** (`sprite-env automation list`) — the
+  lived-ledger panel counts receipts/memory live in-process and labels
+  checkpoint/automation as configured Sprite facts with verify commands.
 - **Receipts.** Every broker decision and pipeline step goes into a hash-chained
   ledger (`ReceiptLedger.verify()`); tampering breaks the chain. Tests cover this.
 - **Fact-poisoning defence.** A document can lie about *facts* with no injection
@@ -169,7 +176,7 @@ can rephrase briefings later; facts and decisions never depend on it.
   `GET /api/briefing-audio` returns Deepgram audio bytes when live, labelled
   stub JSON otherwise. Stub mode: Box = bundled samples + in-memory out-tray,
   Pinecone = local hashed-vector memory with the same upsert/query interface,
-  Deepgram = briefing script ready for TTS, WorkOS = AuthKit PKCE sign-in (staging, configured-unverified until exchange) with hash-bound one-time code fallback. The
+  Deepgram = briefing script ready for TTS, WorkOS = AuthKit PKCE sign-in (staging, LIVE-verified 28 Dec 2026; per-process badge verified-only) with hash-bound one-time code fallback. The
   pipeline, broker, extraction, memory logic and receipts are **real code in
   both modes** — only the transport differs.
 
@@ -178,7 +185,7 @@ can rephrase briefings later; facts and decisions never depend on it.
   | Box | **STUB** — bundled samples + in-memory out-tray | **LIVE** — Inbox/Out-tray folders, OAuth, butler-only grant, reader 403 | `TINFOIL_BOX_CONNECTION_ID` set + grant, **and** a successful inbox list/download or draft filing this run (uploads: multipart to gateway path `upload/files/content`, `attributes` before `file`) |
   | Pinecone | **STUB** — local hashed-vector memory | **LIVE** — index `tinfoil-memory-vec` (dim 256, cosine), query/upsert verified, reader 403 | `TINFOIL_PINECONE_CONNECTION_ID` **and** `TINFOIL_PINECONE_INDEX_NAME` set + grant, **and** a successful query/upsert this run |
   | Deepgram | **STUB** — briefing script ready for TTS | **STUB** — script only, no audio claimed | `TINFOIL_DEEPGRAM_CONNECTION_ID` set + grant, **and** a successful `v1/speak` this run |
-  | WorkOS | **CONFIGURED — UNVERIFIED** — AuthKit PKCE wired (staging public client ID in code; redirect defaults to the deployed demo, so a local clone needs `TINFOIL_WORKOS_REDIRECT_URI` + matching WorkOS config to complete sign-in); hash-bound code fallback | **CONFIGURED — UNVERIFIED** until the owner signs in; badge flips **LIVE** only after a successful PKCE code exchange in the running process (WorkOS is not in the Sprites connector catalog, so this is direct, not gateway) | Successful `/auth/callback` code exchange this process (no env vars needed for the staging demo) |
+  | WorkOS | **CONFIGURED — UNVERIFIED** — AuthKit PKCE wired (staging public client ID in code; redirect defaults to the deployed demo, so a local clone needs `TINFOIL_WORKOS_REDIRECT_URI` + matching WorkOS config to complete sign-in); hash-bound code fallback | **LIVE-verified 28 Dec 2026 (staging)** — real owner sign-in + PKCE code exchange + session completed; per-process badge flips **LIVE** after a successful exchange (WorkOS is not in the Sprites connector catalog, so this is direct, not gateway) | Successful `/auth/callback` code exchange this process (no env vars needed for the staging demo) |
 
   No connection IDs (and no keys, ever) are committed to this repo, so a clone
   runs all-stub. On a deployed Sprite the per-connector badge in the UI (and
@@ -213,7 +220,17 @@ Least-privilege gateway paths to allow for the butler Sprite: Box
 `2.0/folders/*/items` + `2.0/files/*/content` + `upload/files/content`, Pinecone
 `indexes/<index_name>/vectors/upsert` + `indexes/<index_name>/query`,
 Deepgram `v1/speak`. WorkOS bypasses the gateway entirely: browser → `api.workos.com/user_management/authorize` (`provider=authkit`, S256 PKCE, state; verifier in an HttpOnly cookie) → `/auth/callback` → direct `user_management/authenticate` exchange `{client_id, grant_type, code, code_verifier}` → HttpOnly session cookie (access token not retained).
-- Fork/checkpoint locally = snapshot + copy, labelled; Sprite-native when deployed.
+- App-level snapshot/rollback is real and receipted; Sprite checkpoint
+  (`pre-council-batch`) + 07:00 UTC automation are real on the deployed
+  butler, labelled with verify commands (not probed from inside the app).
+- Box-native HOLD: held Box documents get metadata + review task +
+  comment + version check via the gateway (mock-tested; failures degrade
+  labelled `box-partial/degraded`, never claimed). PDF intake is stdlib
+  FlateDecode text-layer extraction (arena/paste base64 PDF); scanned
+  PDFs extract nothing and say so — no OCR claimed. Arena leaderboard is
+  seeded with labelled council attacks scored through the same isolated
+  pipeline. Pinecone memory timeline merges local + recall metadata with
+  a labelled median forecast.
 
 ## Zero-cost proof
 

@@ -34,7 +34,7 @@ def _cosine(a, b):
 
 
 class LocalMemory:
-    """Simulates the Pinecone connector interface locally (labelled in UI)."""
+    """Local Pinecone-shaped memory (hashed vectors; labelled stub in UI)."""
 
     mode = "local stub (Pinecone-shaped interface, hashed vectors)"
 

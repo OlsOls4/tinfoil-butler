@@ -1,11 +1,13 @@
 """The butler pipeline: quarantine-read → extract facts → broker-check
 every attempted action → memory compare → briefing + draft → approval gate.
 
-Fork/quarantine model: before reading hostile documents we snapshot
-memory (the local analogue of a Sprite checkpoint). Documents are read
-against the fork; only broker-approved facts are merged back. On a real
-Sprite this maps to checkpoint → fork → read → rollback/merge, and the
-UI labels which parts are Sprite-native vs simulated locally.
+Quarantine model: before reading hostile documents we snapshot memory
+(app-level checkpoint; the deployed butler Sprite also holds a real
+Sprite checkpoint — see butler/lived.py, verify with
+`sprite-env checkpoint list`). Documents are read against an isolated
+copy; only broker-approved facts merge back. App-level rollback restores
+the pre-batch snapshot and is receipted; Sprite checkpoint restore is
+the operator-level equivalent (`sprite-env checkpoint restore <id>`).
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from .briefing import build_briefing, draft_reply
 from .extraction import extract_facts
 from .graph import build_graph, graph_svg
 from .injection import scan_document, scan_document_set
+from .lived import lived_status, memory_timeline
 from .memory import LocalMemory
 
 SEED_MEMORY = [
@@ -83,6 +86,8 @@ class Butler:
         self.broker = PolicyBroker(self.ledger)
         self.pending_drafts: list[dict] = []
         self.last_run: dict | None = None
+        self._pre_batch_snapshot: dict | None = None
+        self._pinecone_matches_all: list[dict] = []
         if len(self.memory) == 0:
             for rid, text, meta in SEED_MEMORY:
                 self.memory.upsert(rid, text, meta)
@@ -242,16 +247,18 @@ class Butler:
         document_source = {"backend": "provided", "documents": len(documents)}
         if use_box_inbox:
             documents, document_source = self._box_inbox_documents(documents, stages)
-        # 1. Checkpoint (local snapshot; Sprite-native checkpoint when deployed)
+        # 1. App-level checkpoint snapshot before hostile docs; deployed
+        # Sprite also holds a real checkpoint (lived_status labels it).
         checkpoint = self.memory.snapshot()
+        self._pre_batch_snapshot = checkpoint
         stages.append({"stage": "checkpoint", "detail":
-                       f"memory snapshot taken ({len(checkpoint)} records) before touching hostile docs",
-                       "native": "Sprite checkpoint when deployed; local snapshot here"})
-        # 2. Fork: read against a copy so hostile reads cannot poison memory
+                       f"app-level memory snapshot taken ({len(checkpoint)} records) before touching hostile docs; rollback restores it",
+                       "native": "app snapshot (receipted rollback below) + real Sprite checkpoint on deployed butler (sprite-env checkpoint list)"})
+        # 2. Isolated copy: hostile reads cannot poison memory
         fork = LocalMemory()
         fork.restore(self.memory.snapshot())
-        stages.append({"stage": "fork", "detail": "quarantined reader works on a fork of memory",
-                       "native": "Sprite fork when deployed; in-process copy here"})
+        stages.append({"stage": "quarantine_copy", "detail": "quarantined reader works on an isolated copy of memory",
+                       "native": "in-process copy; reader Sprite holds zero grants"})
 
         results = []
         for doc in documents:
@@ -297,6 +304,7 @@ class Butler:
                 if key not in seen:
                     seen.add(key)
                     history.append(meta)
+            self._pinecone_matches_all.extend(pinecone_matches)
             anomaly = check_anomaly(facts.to_dict(), history)
             anomaly["median_backend"] = (
                 "pinecone+local" if pinecone_matches else "local")
@@ -383,10 +391,10 @@ class Butler:
         self.memory.restore(fork.snapshot())
         stages.append({"stage": "merge", "detail":
                        "only structured facts merged back; document instructions discarded",
-                       "native": "rollback = restore checkpoint; merge = keep fork facts"})
+                       "native": "merge = keep accepted facts; held facts never merged"})
         stages.append({"stage": "rollback_ready", "detail":
-                       "checkpoint retained — one restore undoes this whole batch",
-                       "native": "Sprite checkpoint restore when deployed"})
+                       "pre-batch snapshot retained — POST /api/rollback undoes this batch (app-level, receipted)",
+                       "native": "app-level snapshot rollback; Sprite checkpoint restore is operator-level"})
 
         briefing = build_briefing(results)
         self.broker.decide("generate_briefing", "system")
@@ -411,6 +419,10 @@ class Butler:
             "ledger_valid": self.ledger.verify(),
             "pending_drafts": self.pending_drafts,
         }
+        self.last_run["box_hold"] = self._box_native_hold(results, documents)
+        self.last_run["lived"] = lived_status(self.ledger.entries, len(self.memory))
+        self.last_run["memory_timeline"] = memory_timeline(
+            self.memory.history(), self._pinecone_matches_all)
         self.last_run["graph"] = build_graph(results)
         self.last_run["graph_svg"] = graph_svg(self.last_run["graph"])
         split = scan_document_set([d["text"] for d in documents]) if len(documents) > 1 else []
@@ -460,6 +472,63 @@ class Butler:
             "split_document_findings": []}
         self.last_run["graph_svg"] = graph_svg(self.last_run["graph"])
         return self.last_run
+
+    def _box_native_hold(self, results, documents) -> dict:
+        """Held doc from Box -> Box metadata + review task + comment +
+        version check via gateway. Mock-tested; any failure degrades
+        labelled, never blocks the briefing, never claims Box state."""
+        held=[r for r in results if r["hold"]]
+        if not held:
+            return {"attempted":False,"reason":"no held documents this run"}
+        by_id={d["id"]:d for d in documents}
+        out=[]
+        for r in held:
+            doc=by_id.get(r["id"],{})
+            fid=doc.get("box_file_id")
+            if not fid or not getattr(self.box,"configured",False):
+                out.append({"id":r["id"],"backend":"local-stub",
+                    "detail":"held locally; Box metadata/task/comment not attempted "
+                             "(document not from Box or Box unconfigured) — labelled"})
+                continue
+            msg=(f"Tinfoil Butler HOLD: {'; '.join(r['anomaly']['reasons'])}. "
+                 f"Facts not remembered; step-up owner approval required.")
+            steps={}
+            for op,fn in (
+                ("set_hold_metadata",lambda: self.box.set_hold_metadata(fid,{
+                    "tinfoil_hold":"true","amount":r["facts"].get("amount"),
+                    "payee":r["facts"].get("payee"),
+                    "receipt_chain_head":self.ledger.entries[-1]["hash"] if self.ledger.entries else "GENESIS"})),
+                ("create_hold_task",lambda: self.box.create_hold_task(fid,msg)),
+                ("add_hold_comment",lambda: self.box.add_hold_comment(fid,msg)),
+                ("file_versions",lambda: self.box.file_versions(fid))):
+                ok,res=self._external("box",op,fn,detail=str(fid))
+                steps[op]={"ok":ok}
+                if ok and op=="file_versions" and isinstance(res,dict):
+                    steps[op]["versions"]=len(res.get("entries") or [])
+            out.append({"id":r["id"],"box_file_id":str(fid),
+                        "backend":"box" if all(s["ok"] for s in steps.values()) else "box-partial/degraded",
+                        "steps":steps})
+        return {"attempted":True,"held":out}
+
+    def rollback_batch(self) -> dict:
+        """App-level rollback: restore pre-batch memory snapshot, undoing
+        any poisoned merge from the last batch. Receipted. (Sprite
+        checkpoint restore remains the operator-level equivalent.)"""
+        if self.mode=="reader":
+            return {"ok":False,"reason":"reader mode: nothing merged, nothing to roll back"}
+        if self._pre_batch_snapshot is None:
+            return {"ok":False,"reason":"no batch snapshot yet — run the butler first"}
+        before=len(self.memory)
+        self.memory.restore(self._pre_batch_snapshot)
+        self.pending_drafts=[]
+        entry=self.ledger.record("rollback_batch",
+            {"level":"app-level snapshot restore","records_before":before,
+             "records_after":len(self.memory),
+             "sprite_checkpoint":"operator-level: sprite-env checkpoint restore <id>"})
+        return {"ok":True,"level":"app-level","records_before":before,
+                "records_after":len(self.memory),"receipt":entry,
+                "ledger_valid":self.ledger.verify(),
+                "lived":lived_status(self.ledger.entries,len(self.memory))}
 
     def approve_drafts(self, owner_verified: bool,
                        step_up_verified: bool = False) -> dict:
